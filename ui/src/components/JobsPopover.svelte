@@ -168,14 +168,6 @@
         {/each}
       </div>
     {/if}
-
-    <div class="row tiny jlinks">
-      <a href="#/hf" onclick={close}>{t('Загрузки')}</a>
-      <span class="dim">·</span>
-      <a href="#/backends" onclick={close}>{t('Движки')}</a>
-      <span class="dim">·</span>
-      <a href="#/bench" onclick={close}>{t('Бенчмарки')}</a>
-    </div>
   </div>
 {/snippet}
 
@@ -237,5 +229,4 @@
   .jitem.err { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
   .bar.thin { height: 5px; }
   .empty-jobs { text-align: center; padding: 14px 8px; }
-  .jlinks { justify-content: center; padding-top: 4px; border-top: 1px solid var(--line); }
 </style>

@@ -166,6 +166,11 @@ impl Monitor {
                     g.source = "dxgi+nvml".into();
                 }
             }
+            // When NVML is active, drop phantom NVIDIA DXGI duplicates (e.g. from virtual display drivers)
+            // that didn't match any physical NVML device.
+            if !nv.is_empty() {
+                list.retain(|g| g.vendor != "NVIDIA" || g.source == "dxgi+nvml");
+            }
             for (i, g) in list.iter_mut().enumerate() {
                 g.index = i;
             }
@@ -243,7 +248,7 @@ pub fn match_device<'a>(dev_name: &str, dev_total_mib: Option<u64>, gpus: &'a [G
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Performance::*;
@@ -254,13 +259,17 @@ mod win {
 
     pub fn dxgi_adapters() -> Vec<GpuInfo> {
         let mut out = vec![];
+        let mut seen_luids = HashSet::new();
         unsafe {
             let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
             let mut i = 0u32;
             while let Ok(a) = f.EnumAdapters1(i) {
                 i += 1;
                 let Ok(d) = a.GetDesc1() else { continue };
-                if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                if (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 | DXGI_ADAPTER_FLAG_REMOTE.0 as u32)) != 0 {
+                    continue;
+                }
+                if !seen_luids.insert((d.AdapterLuid.HighPart, d.AdapterLuid.LowPart)) {
                     continue;
                 }
                 let name = String::from_utf16_lossy(&d.Description).trim_end_matches('\0').trim().to_string();

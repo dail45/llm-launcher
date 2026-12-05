@@ -18,6 +18,7 @@
   let form = $state<any>(null)
   let src = $state<any>(null)
   let releases = $state<any[]>([])
+  let openReleases = $state<Record<string, boolean>>({})
   let relLoading = $state(false)
 
   const jobs = $derived(
@@ -101,12 +102,17 @@
     let prefs: string[] = ['cpu', 'vulkan']
     let gpuName = gpuNames[0] || t('Ваша система (CPU)')
 
+    const preferWin = onlyWin || (typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent || ''))
+
     if (strata) {
-      const preferred = onlyWin
+      const preferred = preferWin
         ? assets.find((a: any) => a.name.toLowerCase().endsWith('.exe')) || assets.find((a: any) => a.windows) || assets[0]
         : assets.find((a: any) => a.name.toLowerCase().includes('linux')) || assets[0]
       return { rel, asset: preferred, gpuName }
     }
+
+    const osAssets = preferWin ? assets.filter((a: any) => a.windows) : assets
+    const pool = osAssets.length ? osAssets : assets
 
     if (joined.includes('nvidia') || joined.includes('geforce') || joined.includes('rtx') || joined.includes('gtx') || joined.includes('quadro') || joined.includes('tesla')) {
       prefs = ['cuda', 'vulkan']
@@ -117,10 +123,10 @@
     }
 
     for (const k of prefs) {
-      const match = assets.find((a: any) => (a.kind || '').toLowerCase() === k)
+      const match = pool.find((a: any) => (a.kind || '').toLowerCase() === k)
       if (match) return { rel, asset: match, gpuName }
     }
-    return { rel, asset: assets[0], gpuName }
+    return { rel, asset: pool[0], gpuName }
   }
 
   const recommended = $derived(pickRecommendedAsset(releases, app.system?.gpus || [], backendsView.onlyWin, isStrataSrc(src)))
@@ -193,8 +199,13 @@
   async function openSrc(s: any) {
     src = s
     releases = []
+    openReleases = {}
     relLoading = true
-    try { releases = await api.get('/api/github/releases' + q({ repo: s.repo })) } catch (e) { app.err(e) } finally { relLoading = false }
+    try {
+      releases = await api.get('/api/github/releases' + q({ repo: s.repo }))
+      const rec = pickRecommendedAsset(releases, app.system?.gpus || [], backendsView.onlyWin, isStrataSrc(s))
+      if (!rec && releases[0]) openReleases[releases[0].tag] = true
+    } catch (e) { app.err(e) } finally { relLoading = false }
   }
   async function addSrc() {
     const repo = await promptDlg(t('Репозиторий GitHub'), '', t('Формат owner/repo, например ggml-org/llama.cpp'))
@@ -418,9 +429,16 @@
           </div>
         {/if}
 
-        {#each releases.slice(0, backendsView.showAll ? 30 : 5) as rel, i (rel.tag)}
+        {#each releases.slice(0, backendsView.showAll ? 30 : 5) as rel (rel.tag)}
           {@const assets = rel.assets.filter((a: any) => !backendsView.onlyWin || a.windows)}
-          <details class="card" style="margin-bottom:8px" open={i === 0 && !recommended}>
+          <details
+            class="card"
+            style="margin-bottom:8px"
+            open={!!openReleases[rel.tag]}
+            ontoggle={(e) => {
+              openReleases[rel.tag] = (e.currentTarget as HTMLDetailsElement).open
+            }}
+          >
             <summary class="row">
               <Icon name="chevron-right" size={14} class="sum-ico" />
               <b>{rel.tag}</b>

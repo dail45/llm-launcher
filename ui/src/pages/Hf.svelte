@@ -10,8 +10,9 @@
   import MemBar from '../components/MemBar.svelte'
   import Modal from '../components/Modal.svelte'
   import Icon from '../components/Icon.svelte'
-  import VramBadge from '../components/VramBadge.svelte'
+  import MemSplitCell from '../components/MemSplitCell.svelte'
   import EmptyState from '../components/EmptyState.svelte'
+  import { computeWeightSplit } from '../lib/memorySplit'
 
   let query = $state(localStorage.getItem('lll_hf_q') || '')
   let hits = $state<any[]>([])
@@ -29,6 +30,10 @@
   let estBackend = $state('')
   let clearingDone = $state(false)
   let isCompact = $state(false)
+
+  const selectedEngine = $derived<'llama_cpp' | 'rusting_strata'>(
+    backends.find((b) => b.id === estBackend)?.engine === 'rusting_strata' ? 'rusting_strata' : 'llama_cpp',
+  )
 
   const dls = $derived(Object.values(app.downloads).sort((a: any, b: any) => b.created_at - a.created_at) as any[])
   const activeCount = $derived(dls.filter((d) => d.status === 'running' || d.status === 'queued' || d.status === 'paused').length)
@@ -203,6 +208,14 @@
         {#if !filesLoading && files.length}
           <div class="table-wrapper">
             <table>
+              <thead>
+                <tr>
+                  <th>{t('Файл')}</th>
+                  <th>{t('Размер')}</th>
+                  <th class="msplit-th"><span class="t-vram">VRAM</span> / <span class="t-ram">RAM</span> / <span class="t-ssd">SSD</span></th>
+                  <th></th>
+                </tr>
+              </thead>
               <tbody>
                 {#each files as f (f.name)}
                   <tr>
@@ -216,7 +229,11 @@
                       </div>
                     </td>
                     <td class="small num">{bytes(f.size)}</td>
-                    <td>{#if !f.is_mmproj}<VramBadge fit={f.fit} note={f.fit_note} />{/if}</td>
+                    <td>
+                      {#if !f.is_mmproj}
+                        <MemSplitCell split={computeWeightSplit({ size: f.size, system: app.system, engine: selectedEngine })} />
+                      {/if}
+                    </td>
                     <td style="text-align:right">
                       <div class="row nw" style="justify-content:flex-end">
                         {#if !f.is_mmproj}
@@ -248,9 +265,10 @@
           <div class="small muted tabular" style="margin:6px 0">{est.info.arch} · {est.info.n_layers} {t('слоёв')} · ctx max {est.info.ctx_max || '?'}</div>
           <MemBar est={est.estimate} />
           <div class="kv small" style="margin-top:10px">
-            <span>{t('Макс. -ngl')}</span><span class="tabular">{est.max_ngl ?? '—'}</span>
+            {#if est.max_ngl != null}<span>{t('Макс. -ngl')}</span><span class="tabular">{est.max_ngl}</span>{/if}
             <span>{t('Макс. контекст')}</span><span class="tabular">{est.max_ctx ?? '—'}</span>
             {#if est.n_cpu_moe != null}<span>--n-cpu-moe</span><span class="tabular">{est.n_cpu_moe}</span>{/if}
+            {#if est.kv_suggest != null}<span>{t('Реком. --kv')}</span><span class="tabular"><code>{est.kv_suggest}</code></span>{/if}
           </div>
         </div>
       {/if}
@@ -331,9 +349,10 @@
     <div class="small muted tabular" style="margin-bottom:8px">{est.info.arch} · {est.info.n_layers} {t('слоёв')} · ctx max {est.info.ctx_max || '?'}</div>
     <MemBar est={est.estimate} />
     <div class="kv small" style="margin-top:12px">
-      <span>{t('Макс. -ngl')}</span><span class="tabular">{est.max_ngl ?? '—'}</span>
+      {#if est.max_ngl != null}<span>{t('Макс. -ngl')}</span><span class="tabular">{est.max_ngl}</span>{/if}
       <span>{t('Макс. контекст')}</span><span class="tabular">{est.max_ctx ?? '—'}</span>
       {#if est.n_cpu_moe != null}<span>--n-cpu-moe</span><span class="tabular">{est.n_cpu_moe}</span>{/if}
+      {#if est.kv_suggest != null}<span>{t('Реком. --kv')}</span><span class="tabular"><code>{est.kv_suggest}</code></span>{/if}
     </div>
   </Modal>
 {/if}
@@ -350,4 +369,8 @@
 
 <style>
   .est-rail { align-self: start; position: sticky; top: 12px; }
+  .msplit-th { white-space: nowrap; }
+  .msplit-th .t-vram { color: var(--ok); }
+  .msplit-th .t-ram { color: var(--info); }
+  .msplit-th .t-ssd { color: var(--strata); }
 </style>

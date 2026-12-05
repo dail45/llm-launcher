@@ -225,6 +225,23 @@ pub async fn estimate(app: &App, r: &EstimateReq) -> Result<serde_json::Value> {
     if tensors.is_empty() {
         info2.tensor_bytes = total;
     }
+    let is_strata = backend.as_ref().is_some_and(|b| b.engine == crate::types::EngineKind::RustingStrata);
+    if is_strata {
+        inp.strata_gpu = !inp.devices.is_empty();
+        inp.strata_cache_ram_bytes = 4096 << 20;
+        inp.strata_chunk = 2048;
+        let est = memory::estimate_strata(&info2, &tensors, total, &inp);
+        let max_ctx = memory::autofit_strata_ctx(&info2, &tensors, total, &inp);
+        let kv_suggest = memory::autofit_strata_kv(&info2, &tensors, total, &inp);
+        return Ok(serde_json::json!({
+            "info": info,
+            "estimate": est,
+            "max_ngl": serde_json::Value::Null,
+            "max_ctx": max_ctx,
+            "n_cpu_moe": serde_json::Value::Null,
+            "kv_suggest": kv_suggest,
+        }));
+    }
     let est = memory::estimate(&info2, &tensors, total, &inp);
     let max_ngl = memory::autofit_ngl(&info2, &tensors, total, &inp);
     let max_ctx = memory::autofit_ctx(&info2, &tensors, total, &inp);

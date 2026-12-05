@@ -2,6 +2,7 @@ export const modelsView = $state({
   filter: '',
   sort: 'name',
   facet: 'all' as 'all' | 'vision' | 'moe' | 'fav',
+  engineMode: 'auto' as 'auto' | 'llama_cpp' | 'rusting_strata',
 })
 
 export const presetsView = $state({

@@ -490,6 +490,7 @@ pub fn mem_input_from_preset(p: &Preset, engine: EngineKind, schema: Option<&Par
         let strata_arena = truthy(arg(p, schema, &["--arena"])).unwrap_or(false);
         let strata_cache_ram_bytes = as_u64(arg(p, schema, &["--cache-ram"])).unwrap_or(4096) << 20;
         let strata_vram_margin_bytes = as_u64(arg(p, schema, &["--vram-margin"])).map(|mb| mb << 20);
+        let strata_chunk = as_u64(arg(p, schema, &["--chunk"])).unwrap_or(2048);
         return MemInput {
             n_ctx: as_u64(arg(p, schema, &["--ctx"])).unwrap_or(4096),
             parallel: as_u64(arg(p, schema, &["--parallel"])).unwrap_or(1),
@@ -503,6 +504,7 @@ pub fn mem_input_from_preset(p: &Preset, engine: EngineKind, schema: Option<&Par
             strata_arena,
             strata_cache_ram_bytes,
             strata_vram_margin_bytes,
+            strata_chunk,
             ..Default::default()
         };
     }
@@ -669,5 +671,11 @@ Options:
         assert_eq!(mi.cache_v, "turbo4");
         assert!(mi.strata_gpu);
         assert_eq!(mi.strata_cache_ram_bytes, 4096 << 20);
+        assert_eq!(mi.strata_chunk, 2048);
+
+        let mut preset_chunk = preset.clone();
+        preset_chunk.args.insert("--chunk".into(), Value::from(4096));
+        let mi_chunk = mem_input_from_preset(&preset_chunk, EngineKind::RustingStrata, Some(&s), vec![]);
+        assert_eq!(mi_chunk.strata_chunk, 4096);
     }
 }

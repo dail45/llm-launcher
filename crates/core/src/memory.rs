@@ -12,6 +12,35 @@ pub struct TensorLite {
     pub b: u64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WeightBreakdown {
+    pub core: u64,
+    pub experts: u64,
+    pub lookup: u64,
+}
+
+pub fn is_lookup_tensor(name: &str) -> bool {
+    name.contains("per_layer_token_embd")
+        || name.contains("ngram")
+        || name.starts_with("token_embd")
+        || name.starts_with("tok_embd")
+        || name.contains("position_embd")
+}
+
+pub fn classify_tensors(tensors: &[TensorLite]) -> WeightBreakdown {
+    let mut wb = WeightBreakdown::default();
+    for t in tensors {
+        if t.n.contains("_exps") {
+            wb.experts += t.b;
+        } else if is_lookup_tensor(&t.n) {
+            wb.lookup += t.b;
+        } else {
+            wb.core += t.b;
+        }
+    }
+    wb
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceSlot {
     /// backend device id, e.g. CUDA0
@@ -58,6 +87,8 @@ pub struct MemInput {
     pub strata_cache_ram_bytes: u64,
     #[serde(default)]
     pub strata_vram_margin_bytes: Option<u64>,
+    #[serde(default)]
+    pub strata_chunk: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -108,6 +139,22 @@ pub struct Estimate {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub moe_vram_pct: Option<f32>,
+    #[serde(default)]
+    pub disk_bytes: u64,
+    #[serde(default)]
+    pub disk_experts: u64,
+    #[serde(default)]
+    pub disk_lookup: u64,
+    #[serde(default)]
+    pub vram_core: u64,
+    #[serde(default)]
+    pub vram_experts: u64,
+    #[serde(default)]
+    pub ram_experts: u64,
+    #[serde(default)]
+    pub ram_lookup: u64,
+    #[serde(default)]
+    pub is_strata: bool,
 }
 
 pub fn cache_bits(t: &str, custom: &BTreeMap<String, f64>) -> (f64, bool) {
@@ -414,10 +461,18 @@ pub fn estimate(info: &ModelInfo, tensors: &[TensorLite], file_size: u64, inp: &
         fit: worst,
         warnings,
         moe_vram_pct: None,
+        disk_bytes: 0,
+        disk_experts: 0,
+        disk_lookup: 0,
+        vram_core: 0,
+        vram_experts: 0,
+        ram_experts: 0,
+        ram_lookup: 0,
+        is_strata: false,
     }
 }
 
-/// MoE-aware VRAM / RAM estimator for RustingStrata.
+/// MoE-aware VRAM / RAM / SSD estimator for RustingStrata.
 pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64, inp: &MemInput) -> Estimate {
     let mut warnings = vec![];
     let tensors = tensors_or_synth(info, tensors, file_size);
@@ -430,15 +485,7 @@ pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64,
         }
     }
 
-    let mut expert_bytes = 0u64;
-    let mut non_expert_bytes = 0u64;
-    for t in &tensors {
-        if t.n.contains("_exps") {
-            expert_bytes += t.b;
-        } else {
-            non_expert_bytes += t.b;
-        }
-    }
+    let wb = classify_tensors(&tensors);
 
     let (kb, kexact) = cache_bits(&inp.cache_k, &inp.custom_cache_bits);
     let (vb, vexact) = cache_bits(&inp.cache_v, &inp.custom_cache_bits);
@@ -475,8 +522,22 @@ pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64,
     }
 
     let coef = if inp.compute_coef > 0.0 { inp.compute_coef } else { 1.0 };
-    let compute_total = ((512.0 * MIB) * coef) as u64;
+    let chunk = if inp.strata_chunk > 0 { inp.strata_chunk } else { 2048 };
+    let base_scratch = ((chunk.min(8192) * (info.n_embd.max(2048) * 6 + info.n_ff.max(info.n_embd * 3) * 2) * 4) as f64)
+        .clamp(256.0 * MIB, 2048.0 * MIB);
+    let compute_total = (base_scratch * coef) as u64;
     let margin = inp.strata_vram_margin_bytes.unwrap_or(inp.margin_bytes);
+
+    let kv_on_cpu = info.arch.eq_ignore_ascii_case("gemma4");
+    let vram_kv = if kv_on_cpu { 0 } else { kv_bytes };
+    let ram_kv = (if kv_on_cpu { kv_bytes } else { 0 }) + inp.strata_cache_ram_bytes;
+
+    const ARENA_HEADROOM: u64 = 6 << 30;
+    let total_file = file_size.max(wb.core + wb.experts + wb.lookup);
+    let arena_ok = inp.strata_arena && (inp.ram_free_bytes == 0 || total_file.saturating_add(ARENA_HEADROOM) <= inp.ram_free_bytes);
+    if inp.strata_arena && !arena_ok {
+        warnings.push("Недостаточно свободной RAM для --arena (нужен размер файла + 6 ГиБ) — RustingStrata переключится на mmap".into());
+    }
 
     let fit_of = |need: u64, free: u64, m: u64| -> Fit {
         let avail = free.saturating_sub(m);
@@ -491,16 +552,45 @@ pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64,
 
     if !inp.strata_gpu || ndev == 0 {
         let mut cpu = Usage::default();
-        cpu.weights = if inp.strata_arena {
-            file_size.max(non_expert_bytes + expert_bytes)
-        } else {
-            non_expert_bytes + expert_bytes
-        };
         cpu.kv = kv_bytes + inp.strata_cache_ram_bytes;
         cpu.compute = compute_total;
         cpu.extra = inp.extra_gpu_bytes;
+
+        let (ram_experts, ram_lookup, disk_experts, disk_lookup, disk_bytes) = if arena_ok {
+            cpu.weights = total_file;
+            (wb.experts, wb.lookup, 0u64, 0u64, 0u64)
+        } else if inp.ram_free_bytes > 0 {
+            let ram_os_reserve = if inp.ram_free_bytes > (2 << 30) { 1 << 30 } else { 0 };
+            let ram_for_weights = inp.ram_free_bytes.saturating_sub(cpu.kv + cpu.compute + cpu.extra + ram_os_reserve);
+            let ram_core = wb.core.min(ram_for_weights);
+            let rem1 = ram_for_weights.saturating_sub(ram_core);
+            let ram_exp = wb.experts.min(rem1);
+            let rem2 = rem1.saturating_sub(ram_exp);
+            let ram_lkp = wb.lookup.min(rem2);
+            let disk_core = wb.core.saturating_sub(ram_core);
+            let disk_exp = wb.experts.saturating_sub(ram_exp) + disk_core;
+            let disk_lkp = wb.lookup.saturating_sub(ram_lkp);
+            let disk_tot = disk_exp + disk_lkp;
+            cpu.weights = ram_core + ram_exp + ram_lkp;
+            (ram_exp, ram_lkp, disk_exp, disk_lkp, disk_tot)
+        } else {
+            cpu.weights = wb.core + wb.experts + wb.lookup;
+            (wb.experts, wb.lookup, 0u64, 0u64, 0u64)
+        };
+
         let cpu_total = cpu.total();
-        let cpu_fit = if inp.ram_free_bytes == 0 { Fit::Good } else { fit_of(cpu_total, inp.ram_free_bytes, 0) };
+        let cpu_fit = if disk_bytes > 0 {
+            Fit::Tight
+        } else if inp.ram_free_bytes == 0 {
+            Fit::Good
+        } else if cpu.kv + cpu.compute + cpu.extra > inp.ram_free_bytes {
+            Fit::No
+        } else {
+            match fit_of(cpu_total, inp.ram_free_bytes, 0) {
+                Fit::Good => Fit::Good,
+                Fit::Tight | Fit::No => Fit::Tight,
+            }
+        };
         let devices = inp
             .devices
             .iter()
@@ -526,7 +616,15 @@ pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64,
             kv_per_token_bytes: kv_per_token,
             fit: cpu_fit,
             warnings,
-            moe_vram_pct: if expert_bytes > 0 { Some(0.0) } else { None },
+            moe_vram_pct: if wb.experts > 0 { Some(0.0) } else { None },
+            disk_bytes,
+            disk_experts,
+            disk_lookup,
+            vram_core: 0,
+            vram_experts: 0,
+            ram_experts,
+            ram_lookup,
+            is_strata: true,
         };
     }
 
@@ -537,8 +635,8 @@ pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64,
 
     for (i, d) in inp.devices.iter().enumerate() {
         let share = d.free_bytes.max(1) as f64 / total_free;
-        dev[i].weights = (non_expert_bytes as f64 * share) as u64;
-        dev[i].kv = (kv_bytes as f64 * share) as u64;
+        dev[i].weights = (wb.core as f64 * share) as u64;
+        dev[i].kv = (vram_kv as f64 * share) as u64;
         dev[i].compute = (compute_total as f64 * share) as u64;
         dev[i].overhead = inp.gpu_overhead_bytes;
         dev[i].extra = (inp.extra_gpu_bytes as f64 * share) as u64;
@@ -548,37 +646,50 @@ pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64,
     }
 
     let total_headroom: u64 = headroom.iter().sum();
-    let mut cpu = Usage::default();
-    let moe_vram_pct = if expert_bytes > 0 {
-        let cached = expert_bytes.min(total_headroom);
-        if total_headroom > 0 && cached > 0 {
-            let mut remaining = cached;
-            for i in 0..ndev {
-                let add = if i + 1 == ndev {
-                    remaining.min(headroom[i])
-                } else {
-                    (((cached as f64) * (headroom[i] as f64 / total_headroom as f64)) as u64).min(headroom[i]).min(remaining)
-                };
-                dev[i].weights += add;
-                remaining = remaining.saturating_sub(add);
-            }
+    let cached = wb.experts.min(total_headroom);
+    if total_headroom > 0 && cached > 0 {
+        let mut remaining = cached;
+        for i in 0..ndev {
+            let add = if i + 1 == ndev {
+                remaining.min(headroom[i])
+            } else {
+                (((cached as f64) * (headroom[i] as f64 / total_headroom as f64)) as u64).min(headroom[i]).min(remaining)
+            };
+            dev[i].weights += add;
+            remaining = remaining.saturating_sub(add);
         }
-        let overflow = expert_bytes.saturating_sub(cached);
-        cpu.weights = if inp.strata_arena {
-            file_size.max(non_expert_bytes + expert_bytes)
-        } else {
-            overflow
-        };
-        Some(((cached as f64 / expert_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    }
+    let vram_core = wb.core;
+    let vram_experts = cached;
+    let moe_vram_pct = if wb.experts > 0 {
+        Some(((cached as f64 / wb.experts as f64) * 100.0).clamp(0.0, 100.0) as f32)
     } else {
-        if inp.strata_arena {
-            cpu.weights = file_size.max(non_expert_bytes);
-        }
         None
     };
 
-    cpu.kv = inp.strata_cache_ram_bytes;
+    let overflow_experts = wb.experts.saturating_sub(cached);
+    let mut cpu = Usage::default();
+    cpu.kv = ram_kv;
     cpu.compute = (64.0 * MIB) as u64;
+
+    let (ram_experts, ram_lookup, disk_experts, disk_lookup, disk_bytes) = if arena_ok {
+        cpu.weights = total_file;
+        (overflow_experts, wb.lookup, 0u64, 0u64, 0u64)
+    } else if inp.ram_free_bytes > 0 {
+        let ram_os_reserve = if inp.ram_free_bytes > (2 << 30) { 1 << 30 } else { 0 };
+        let ram_for_weights = inp.ram_free_bytes.saturating_sub(cpu.kv + cpu.compute + ram_os_reserve);
+        let ram_exp = overflow_experts.min(ram_for_weights);
+        let rem = ram_for_weights.saturating_sub(ram_exp);
+        let ram_lkp = wb.lookup.min(rem);
+        let disk_exp = overflow_experts.saturating_sub(ram_exp);
+        let disk_lkp = wb.lookup.saturating_sub(ram_lkp);
+        let disk_tot = disk_exp + disk_lkp;
+        cpu.weights = ram_exp + ram_lkp;
+        (ram_exp, ram_lkp, disk_exp, disk_lkp, disk_tot)
+    } else {
+        cpu.weights = overflow_experts + wb.lookup;
+        (overflow_experts, wb.lookup, 0u64, 0u64, 0u64)
+    };
 
     let mut any_mandatory_overflow = false;
     let devices: Vec<DeviceEstimate> = inp
@@ -615,17 +726,25 @@ pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64,
     }
 
     let cpu_total = cpu.total();
-    let cpu_fit = if inp.ram_free_bytes == 0 { Fit::Good } else { fit_of(cpu_total, inp.ram_free_bytes, 0) };
-    let worst = devices
-        .iter()
-        .map(|d| d.fit.clone())
-        .chain(std::iter::once(cpu_fit.clone()))
-        .max_by_key(|f| match f {
-            Fit::Good => 0,
-            Fit::Tight => 1,
-            Fit::No => 2,
-        })
-        .unwrap_or(Fit::Good);
+    let cpu_fit = if disk_bytes > 0 {
+        Fit::Tight
+    } else if inp.ram_free_bytes == 0 {
+        Fit::Good
+    } else if cpu.kv + cpu.compute > inp.ram_free_bytes {
+        Fit::No
+    } else {
+        match fit_of(cpu_total, inp.ram_free_bytes, 0) {
+            Fit::Good => Fit::Good,
+            Fit::Tight | Fit::No => Fit::Tight,
+        }
+    };
+    let fit = if any_mandatory_overflow {
+        Fit::No
+    } else if disk_bytes > 0 || devices.iter().any(|d| d.fit == Fit::Tight) || cpu_fit == Fit::Tight {
+        Fit::Tight
+    } else {
+        Fit::Good
+    };
 
     Estimate {
         devices,
@@ -637,9 +756,17 @@ pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64,
         n_layers: nl as u64,
         output_on_gpu: true,
         kv_per_token_bytes: kv_per_token,
-        fit: worst,
+        fit,
         warnings,
         moe_vram_pct,
+        disk_bytes,
+        disk_experts,
+        disk_lookup,
+        vram_core,
+        vram_experts,
+        ram_experts,
+        ram_lookup,
+        is_strata: true,
     }
 }
 
@@ -902,5 +1029,74 @@ mod tests {
         low_moe.n_ctx = 32768;
         let kv = autofit_strata_kv(&info, &t, 0, &low_moe);
         assert!(matches!(kv.as_deref(), Some("q8") | Some("turbo4")), "kv={kv:?}");
+    }
+
+    #[test]
+    fn strata_qwen4exp_lookup_and_nvme_spill() {
+        let (mut info, mut t) = llama8b();
+        info.arch = "qwen4exp".into();
+        info.n_expert = 128;
+        // Large host-resident lookup table (12 GiB) + 32 GiB MoE experts
+        t.push(TensorLite { n: "per_layer_token_embd.weight".into(), b: 12 << 30 });
+        for i in 0..32 {
+            t.push(TensorLite { n: format!("blk.{i}.ffn_up_exps.weight"), b: 1 << 30 });
+        }
+        let wb = classify_tensors(&t);
+        assert!(wb.lookup >= (12 << 30) + (280 << 20));
+        assert_eq!(wb.experts, 32 << 30);
+
+        let mut i = inp(16);
+        i.strata_gpu = true;
+        i.strata_vram_margin_bytes = Some(512 << 20);
+        i.strata_cache_ram_bytes = 4096 << 20;
+        i.ram_free_bytes = 24 << 30;
+        let e = estimate_strata(&info, &t, 0, &i);
+        assert!(e.is_strata);
+        assert_eq!(e.fit, Fit::Tight);
+        assert!(e.disk_bytes > 0, "expected NVMe spill when model > VRAM + RAM");
+        assert_eq!(e.disk_bytes, e.disk_experts + e.disk_lookup);
+        assert_eq!(e.vram_core, wb.core);
+        assert!(e.vram_core < (6 << 30), "per_layer_token_embd must not inflate vram_core");
+    }
+
+    #[test]
+    fn strata_mandatory_vram_oom() {
+        let (info, t) = llama8b();
+        let mut i = inp(4);
+        i.strata_gpu = true;
+        i.strata_vram_margin_bytes = Some(512 << 20);
+        i.n_ctx = 16384;
+        let e = estimate_strata(&info, &t, 0, &i);
+        assert!(e.is_strata);
+        assert_eq!(e.fit, Fit::No);
+        assert!(!e.warnings.is_empty());
+    }
+
+    #[test]
+    fn strata_arena_insufficient_ram_warns_no_oom() {
+        let (mut info, mut t) = llama8b();
+        info.n_expert = 64;
+        for i in 0..32 {
+            t.push(TensorLite { n: format!("blk.{i}.ffn_up_exps.weight"), b: 512 << 20 });
+        }
+        let mut i = inp(16);
+        i.strata_gpu = true;
+        i.strata_arena = true;
+        i.ram_free_bytes = 20 << 30; // file ~21 GiB + 6 GiB > 20 GiB
+        let e = estimate_strata(&info, &t, 21 << 30, &i);
+        assert!(e.warnings.iter().any(|w| w.contains("--arena")), "warnings={:?}", e.warnings);
+        assert_ne!(e.fit, Fit::No);
+    }
+
+    #[test]
+    fn strata_gemma4_kv_in_ram() {
+        let (mut info, t) = llama8b();
+        info.arch = "gemma4".into();
+        let mut i = inp(16);
+        i.strata_gpu = true;
+        i.strata_cache_ram_bytes = 2048 << 20;
+        let e = estimate_strata(&info, &t, 0, &i);
+        assert_eq!(e.devices[0].usage.kv, 0, "gemma4 KV should reside in RAM");
+        assert!(e.cpu.kv >= (1 << 30) + (2048 << 20), "cpu.kv={}", e.cpu.kv);
     }
 }

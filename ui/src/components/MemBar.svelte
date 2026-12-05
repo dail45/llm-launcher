@@ -88,6 +88,32 @@
   }
 
   const sum = (u: any) => (u ? u.weights + u.kv + u.compute + u.overhead + u.extra : 0)
+  const ramDenom = $derived(Math.max(est?.ram_free || 0, sum(est?.cpu), 1))
+
+  function gpuWeightTip(d: any): string {
+    if (est?.is_strata && est.vram_experts > 0) {
+      let vCore = est.vram_core || 0
+      let vExp = est.vram_experts || 0
+      if ((est.devices?.length || 0) > 1) {
+        const totGpuW = est.devices.reduce((a: number, x: any) => a + (x.usage?.weights || 0), 0) || 1
+        const share = (d.usage?.weights || 0) / totGpuW
+        vCore = Math.round((est.vram_core || 0) * share)
+        vExp = Math.max(0, (d.usage?.weights || 0) - vCore)
+      }
+      return `${t('Веса')}: ${bytes(d.usage.weights)} (${t('Ядро')}: ${bytes(vCore)} + ${t('Эксперты')}: ${bytes(vExp)}, ${Math.round(est.moe_vram_pct ?? 0)}%)`
+    }
+    return `${t('Веса')}: ${bytes(d.usage.weights)}`
+  }
+
+  function ramWeightTip(): string {
+    if (est?.is_strata && ((est.ram_experts || 0) > 0 || (est.ram_lookup || 0) > 0)) {
+      const rp: string[] = []
+      if (est.ram_experts > 0) rp.push(`${t('Эксперты')}: ${bytes(est.ram_experts)}`)
+      if (est.ram_lookup > 0) rp.push(`N-gram / PLE: ${bytes(est.ram_lookup)}`)
+      return `${t('Веса')}: ${bytes(est.cpu.weights)} (${rp.join(' + ')})`
+    }
+    return `${t('Веса')}: ${bytes(est.cpu.weights)}`
+  }
 </script>
 
 <svelte:window onclick={onWinClick} onkeydown={onWinKey} />
@@ -118,13 +144,14 @@
           {/if}
           {#each parts as [k, l, c]}
             {#if d.usage[k] > 0}
+              {@const segTip = k === 'weights' ? gpuWeightTip(d) : `${t(l)}: ${bytes(d.usage[k])}`}
               <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
               <div
                 class="mseg"
                 tabindex="0"
                 role="button"
-                aria-label={`${t(l)}: ${bytes(d.usage[k])}`}
-                use:tip={`${t(l)}: ${bytes(d.usage[k])}`}
+                aria-label={segTip}
+                use:tip={segTip}
                 style="width:{(d.usage[k] / total) * 100}%;background:{c}"
               ></div>
             {/if}
@@ -146,19 +173,24 @@
         <b>CPU / RAM</b>
         <span class="sp"></span>
         <span class="tabular">{bytes(sum(est.cpu))} / {t('свободно')} {bytes(est.ram_free)}</span>
-        <span class="badge {fitCls(est.cpu_fit)}">{fitTxt(est.cpu_fit)}</span>
+        {#if est.disk_bytes > 0}
+          <span class="badge info">page cache</span>
+        {:else}
+          <span class="badge {fitCls(est.cpu_fit)}">{fitTxt(est.cpu_fit)}</span>
+        {/if}
       </div>
       <div class="bar big">
         {#each parts as [k, l, c]}
           {#if est.cpu[k] > 0}
+            {@const segTip = k === 'weights' ? ramWeightTip() : `${t(l)}: ${bytes(est.cpu[k])}`}
             <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <div
               class="mseg"
               tabindex="0"
               role="button"
-              aria-label={`${t(l)}: ${bytes(est.cpu[k])}`}
-              use:tip={`${t(l)}: ${bytes(est.cpu[k])}`}
-              style="width:{(est.cpu[k] / Math.max(est.cpu_total || est.ram_free, 1)) * 100}%;background:{c}"
+              aria-label={segTip}
+              use:tip={segTip}
+              style="width:{(est.cpu[k] / ramDenom) * 100}%;background:{c}"
             ></div>
           {/if}
         {/each}
@@ -172,6 +204,40 @@
         ></div>
       </div>
     </div>
+    {#if est.disk_bytes > 0}
+      <div>
+        <div class="row small">
+          <b>SSD / NVMe</b>
+          <span class="sp"></span>
+          <span class="tabular">{bytes(est.disk_bytes)} {t('с диска')}</span>
+          <span class="badge strata">NVMe stream</span>
+        </div>
+        <div class="bar big">
+          {#if est.disk_experts > 0}
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div
+              class="mseg"
+              tabindex="0"
+              role="button"
+              aria-label={`${t('Холодные эксперты')}: ${bytes(est.disk_experts)}`}
+              use:tip={`${t('Холодные эксперты')}: ${bytes(est.disk_experts)}`}
+              style="width:{(est.disk_experts / est.disk_bytes) * 100}%;background:var(--strata)"
+            ></div>
+          {/if}
+          {#if est.disk_lookup > 0}
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div
+              class="mseg"
+              tabindex="0"
+              role="button"
+              aria-label={`N-gram / PLE: ${bytes(est.disk_lookup)}`}
+              use:tip={`N-gram / PLE: ${bytes(est.disk_lookup)}`}
+              style="width:{(est.disk_lookup / est.disk_bytes) * 100}%;background:var(--seg-lookup)"
+            ></div>
+          {/if}
+        </div>
+      </div>
+    {/if}
     <div class="row tiny">
       {#each parts as [k, l, c]}
         {@const tot = est.devices.reduce((a: number, d: any) => a + (d.usage[k] || 0), 0) + (est.cpu[k] || 0)}
@@ -186,7 +252,19 @@
         <span class="badge {mp >= 70 ? 'ok' : mp >= 30 ? 'warn' : 'bad'}">{t('MoE в VRAM')}: <b>{mp}%</b></span>
       {/if}
       <span class="sp"></span>
-      <VramBadge fit={est.fit} />
+      {#if est.is_strata}
+        {#if est.fit === 'no'}
+          <span class="badge bad vram-badge"><span class="vdot"></span>{t('Не хватает VRAM')}</span>
+        {:else if est.disk_bytes > 0}
+          <span class="badge strata vram-badge"><span class="vdot"></span>{t('Стриминг с SSD')}</span>
+        {:else if est.cpu?.weights > 0}
+          <span class="badge info vram-badge"><span class="vdot"></span>GPU + RAM</span>
+        {:else}
+          <span class="badge ok vram-badge"><span class="vdot"></span>{t('Полностью в GPU')}</span>
+        {/if}
+      {:else}
+        <VramBadge fit={est.fit} />
+      {/if}
     </div>
     {#each est.warnings as w}<div class="alert warn small">{w}</div>{/each}
   </div>
@@ -198,6 +276,8 @@
   .mseg { cursor: pointer; transition: filter 0.1s; height: 100%; }
   .mseg:hover, .mseg:focus-visible { filter: brightness(1.3); outline: none; }
   .mseg.rest { flex: 1; }
+  .vram-badge { gap: 5px; }
+  .vdot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
   .mtip {
     position: fixed;
     transform: translate(-50%, calc(-100% - 6px));

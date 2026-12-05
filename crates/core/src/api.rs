@@ -681,10 +681,12 @@ async fn delete_dir(State(app): State<AppRef>, _a: Admin, Path(id): Path<String>
     ok()
 }
 fn model_summary(m: &Model) -> Value {
+    let wb = memory::classify_tensors(&m.tensors);
     let mut v = serde_json::to_value(m).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
         o.remove("tensors");
         o.remove("meta");
+        o.insert("weight_breakdown".into(), json!(wb));
         if let Some(i) = o.get_mut("info").and_then(|i| i.as_object_mut()) {
             i.remove("chat_template");
         }
@@ -697,6 +699,7 @@ async fn list_models(State(app): State<AppRef>, _a: Admin) -> R<J> {
 }
 async fn get_model(State(app): State<AppRef>, _a: Admin, Path(id): Path<String>) -> R<J> {
     let m = app.model(&id)?;
+    let wb = memory::classify_tensors(&m.tensors);
     let mut by_type: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut experts = 0u64;
     for t in &m.tensors {
@@ -711,7 +714,14 @@ async fn get_model(State(app): State<AppRef>, _a: Admin, Path(id): Path<String>)
     let mut v = serde_json::to_value(&m).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
         o.remove("tensors");
-        o.insert("tensor_summary".into(), json!({"groups": by_type, "expert_bytes": experts, "count": m.tensors.len()}));
+        o.insert("tensor_summary".into(), json!({
+            "groups": by_type,
+            "expert_bytes": experts,
+            "count": m.tensors.len(),
+            "weight_breakdown": wb,
+            "core_bytes": wb.core,
+            "lookup_bytes": wb.lookup,
+        }));
     }
     j(v)
 }

@@ -824,5 +824,13 @@ export const EN: Record<string, string> = {
  "Обзор…": "Browse…",
  "Системный выбор папки недоступен": "System folder picker unavailable",
  "Введите путь вручную (доступно только локально на Windows).": "Enter the path manually (native picker is only available locally on Windows).",
- "Один бинарник автоматически поддерживает CUDA (NVRTC) и Vulkan — выбор типа сборки не требуется.": "A single binary automatically supports CUDA (NVRTC) and Vulkan — no build type selection needed."
+ "Один бинарник автоматически поддерживает CUDA (NVRTC) и Vulkan — выбор типа сборки не требуется.": "A single binary automatically supports CUDA (NVRTC) and Vulkan — no build type selection needed.",
+ "с диска": "from disk",
+ "Холодные эксперты": "Cold experts",
+ "Ядро": "Core",
+ "Не хватает VRAM": "Not enough VRAM",
+ "Стриминг с SSD": "SSD streaming",
+ "Не поддерживается Strata": "Not supported by Strata",
+ "Авто": "Auto",
+ "Реком. --kv": "Suggested --kv"
 }

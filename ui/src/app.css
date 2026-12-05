@@ -25,6 +25,7 @@
   --seg-compute: var(--warn);
   --seg-overhead: #a07cff;
   --seg-extra: var(--info);
+  --seg-lookup: #e08e45;
   --r-sm: 6px;
   --r: 8px;
   --r-lg: 12px;
@@ -60,6 +61,7 @@
   --acc-bg: color-mix(in srgb, var(--acc) 14%, transparent);
   --strata-bg: color-mix(in srgb, var(--strata) 14%, transparent);
   --seg-overhead: #6d4aff;
+  --seg-lookup: #a85d18;
   --shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
   color-scheme: light;
 }

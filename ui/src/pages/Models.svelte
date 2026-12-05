@@ -10,11 +10,13 @@
   import Modal from '../components/Modal.svelte'
   import Icon from '../components/Icon.svelte'
   import EmptyState from '../components/EmptyState.svelte'
-  import VramBadge from '../components/VramBadge.svelte'
+  import MemSplitCell from '../components/MemSplitCell.svelte'
+  import { computeWeightSplit, isStrataArch } from '../lib/memorySplit'
 
   let models = $state<any[]>([])
   let dirs = $state<any[]>([])
   let presets = $state<any[]>([])
+  let backends = $state<any[]>([])
   let scanning = $state(false)
   let showDirs = $state(false)
   let detail = $state<any>(null)
@@ -22,10 +24,18 @@
 
   async function load() {
     try {
-      ;[models, dirs, presets] = await Promise.all([api.get('/api/models'), api.get('/api/model-dirs'), api.get('/api/presets')])
+      ;[models, dirs, presets, backends] = await Promise.all([
+        api.get('/api/models'),
+        api.get('/api/model-dirs'),
+        api.get('/api/presets'),
+        api.get('/api/backends').catch(() => []),
+      ])
     } catch (e) { app.err(e) }
   }
   onMount(load)
+
+  const hasLlama = $derived(backends.some((b) => b.engine !== 'rusting_strata'))
+  const hasStrata = $derived(backends.some((b) => b.engine === 'rusting_strata'))
 
   const enabledDirsCount = $derived(dirs.filter((d) => d.enabled).length)
   const facetCounts = $derived({
@@ -68,14 +78,29 @@
 
   const usedBy = (id: string) => presets.filter((p) => p.model_id === id)
 
-  function quickModelFit(m: any, gpus: any[], ramTotal: number): 'good' | 'tight' | 'bad' | null {
+  function resolveEngine(m: any): 'llama_cpp' | 'rusting_strata' {
+    if (modelsView.engineMode !== 'auto') return modelsView.engineMode
+    const ps = usedBy(m.id)
+    if (ps.length > 0) {
+      const b = backends.find((x) => x.id === ps[0].backend_id)
+      if (b) return b.engine === 'rusting_strata' ? 'rusting_strata' : 'llama_cpp'
+    }
+    if (hasStrata && isStrataArch(m.info?.arch)) return 'rusting_strata'
+    return 'llama_cpp'
+  }
+
+  function splitFor(m: any) {
     if (m.info?.is_mmproj || !m.size) return null
-    const vramTotal = (gpus || []).reduce((s: number, g: any) => s + (g.total_bytes || 0), 0)
-    if (!vramTotal && !ramTotal) return null
-    const need = m.size * 1.15
-    if (vramTotal > 0 && need <= vramTotal * 0.92) return 'good'
-    if (vramTotal + (ramTotal || 0) * 0.75 >= need) return 'tight'
-    return 'bad'
+    const engine = resolveEngine(m)
+    const compareWith = hasLlama && hasStrata ? (engine === 'rusting_strata' ? 'llama_cpp' : 'rusting_strata') : null
+    return computeWeightSplit({
+      size: m.size,
+      arch: m.info?.arch,
+      breakdown: m.weight_breakdown,
+      system: app.system,
+      engine,
+      compareWith,
+    })
   }
 
   async function addDir() {
@@ -166,6 +191,13 @@
       <option value="size">{t('по размеру')}</option>
       <option value="date">{t('по дате')}</option>
     </select>
+    {#if hasLlama && hasStrata}
+      <div class="seg-ctrl" role="group" aria-label={t('Движок')}>
+        <button class:on={modelsView.engineMode === 'auto'} onclick={() => (modelsView.engineMode = 'auto')}>{t('Авто')}</button>
+        <button class:on={modelsView.engineMode === 'llama_cpp'} onclick={() => (modelsView.engineMode = 'llama_cpp')}>llama.cpp</button>
+        <button class:on={modelsView.engineMode === 'rusting_strata'} onclick={() => (modelsView.engineMode = 'rusting_strata')}>Strata</button>
+      </div>
+    {/if}
   </div>
 
   <div class="row" style="margin-bottom:12px;gap:6px">
@@ -207,7 +239,7 @@
               <th>{t('Архитектура')}</th>
               <th>{t('Квант')}</th>
               <th>{t('Размер')}</th>
-              <th>VRAM</th>
+              <th class="msplit-th"><span class="t-vram">VRAM</span> / <span class="t-ram">RAM</span> / <span class="t-ssd">SSD</span></th>
               <th>ctx</th>
               <th>{t('Пресеты')}</th>
               <th></th>
@@ -215,7 +247,7 @@
           </thead>
           <tbody>
             {#each shown as m (m.id)}
-              {@const fit = quickModelFit(m, app.system?.gpus || [], app.system?.ram_total || 0)}
+              {@const split = splitFor(m)}
               <tr class="click" onclick={() => open(m)}>
                 <td>
                   <button
@@ -242,7 +274,7 @@
                 <td class="small">{m.info.arch} {m.info.size_label || (m.info.n_params ? num(m.info.n_params) : '')}</td>
                 <td>{#if m.info.file_type}<span class="badge acc">{m.info.file_type}</span>{:else}<span class="dim">—</span>{/if}</td>
                 <td class="small num">{bytes(m.size)}</td>
-                <td>{#if fit}<VramBadge {fit} />{:else}<span class="dim small">—</span>{/if}</td>
+                <td><MemSplitCell {split} /></td>
                 <td class="small num">{m.info.ctx_max ? num(m.info.ctx_max) : '—'}</td>
                 <td class="small num">{usedBy(m.id).length || ''}</td>
                 <td style="text-align:right">
@@ -261,7 +293,7 @@
 
     <div class="mob-only col" style="gap:10px">
       {#each shown as m (m.id)}
-        {@const fit = quickModelFit(m, app.system?.gpus || [], app.system?.ram_total || 0)}
+        {@const split = splitFor(m)}
         <div class="card mcard" role="button" tabindex="0" onclick={() => open(m)} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(m) } }}>
           <div class="row nw">
             <button
@@ -277,7 +309,7 @@
           </div>
           <div class="row tiny" style="margin-top:6px;gap:5px">
             {#if m.info.file_type}<span class="badge acc">{m.info.file_type}</span>{/if}
-            {#if fit}<VramBadge {fit} />{/if}
+            {#if split}<MemSplitCell {split} compact />{/if}
             {#if m.missing}<span class="badge bad">{t('файл не найден')}</span>{/if}
             {#if m.info.is_mmproj}<span class="badge info">mmproj</span>{/if}
             {#if m.mmproj_id}<span class="badge info"><Icon name="eye" size={11} /> vision</span>{/if}
@@ -395,4 +427,8 @@
   .fav-btn.on { color: var(--warn); }
   .mcard { cursor: pointer; }
   .mcard:hover { border-color: var(--fg3); }
+  .msplit-th { white-space: nowrap; }
+  .msplit-th .t-vram { color: var(--ok); }
+  .msplit-th .t-ram { color: var(--info); }
+  .msplit-th .t-ssd { color: var(--strata); }
 </style>

@@ -815,5 +815,14 @@ export const EN: Record<string, string> = {
  "Создайте API-ключ для доступа к роутеру из внешних клиентов.": "Create an API key to access the router from external clients.",
  "Папка для сборок движков": "Engine builds folder",
  "MCP-серверов нет": "No MCP servers",
- "Переподключить": "Reconnect"
+ "Переподключить": "Reconnect",
+ "Добавить движок": "Add engine",
+ "Изменить движок": "Edit engine",
+ "Сборки llama.cpp, форки и RustingStrata для запуска моделей.": "llama.cpp builds, forks, and RustingStrata for running models.",
+ "Выберите источник слева. Официальный llama.cpp, RustingStrata и форки (например, с turbo3 или bonsai) публикуют готовые Windows-сборки в релизах.": "Select a source on the left. Official llama.cpp, RustingStrata, and forks (e.g., turbo3 or bonsai) publish ready-to-use Windows builds in releases.",
+ "Выбрать папку": "Choose folder",
+ "Обзор…": "Browse…",
+ "Системный выбор папки недоступен": "System folder picker unavailable",
+ "Введите путь вручную (доступно только локально на Windows).": "Enter the path manually (native picker is only available locally on Windows).",
+ "Один бинарник автоматически поддерживает CUDA (NVRTC) и Vulkan — выбор типа сборки не требуется.": "A single binary automatically supports CUDA (NVRTC) and Vulkan — no build type selection needed."
 }

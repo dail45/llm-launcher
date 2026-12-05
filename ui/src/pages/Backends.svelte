@@ -5,6 +5,7 @@
   import { t } from '../lib/i18n.svelte'
   import { bytes } from '../lib/fmt'
   import { confirmDlg, promptDlg } from '../lib/dialog.svelte'
+  import { pickPath } from '../lib/pick'
   import { backendsView } from '../lib/viewState.svelte'
   import Modal from '../components/Modal.svelte'
   import Icon from '../components/Icon.svelte'
@@ -142,11 +143,12 @@
   async function save() {
     busy.form = true
     try {
+      const isStrata = form.engine === 'rusting_strata'
       const body = {
         name: form.name,
         dir: form.dir,
         engine: form.engine || 'llama_cpp',
-        kind: form.kind || null,
+        kind: isStrata ? null : form.kind || null,
         color: form.color || null,
         notes: form.notes || '',
       }
@@ -155,6 +157,27 @@
       form = null
       load()
     } catch (e) { app.err(e) } finally { busy.form = false }
+  }
+  async function browseDir() {
+    if (!form) return
+    busy.pick = true
+    try {
+      const title = form.engine === 'rusting_strata' ? t('Папка с rustingstrata.exe') : t('Папка с llama-server.exe')
+      const res = await pickPath({ kind: 'dir', title, start_dir: form.dir || undefined })
+      if (!res.supported) {
+        app.toast('info', t('Системный выбор папки недоступен'), t('Введите путь вручную (доступно только локально на Windows).'))
+        return
+      }
+      if (res.path) {
+        form.dir = res.path
+        if (!form.name) {
+          const base = res.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop()
+          if (base) form.name = base
+        }
+      }
+    } finally {
+      busy.pick = false
+    }
   }
   async function rescan(b: any) {
     busy[b.id] = true
@@ -221,12 +244,12 @@
 <div class="page-hd">
   <div>
     <h1>{t('Движки')}</h1>
-    <div class="small muted">{t('Сборки llama.cpp, форки и будущие движки (например, RustingStrata) для запуска моделей.')}</div>
+    <div class="small muted">{t('Сборки llama.cpp, форки и RustingStrata для запуска моделей.')}</div>
   </div>
   <span class="sp"></span>
   <button class="primary" onclick={() => (form = { name: '', dir: '', engine: 'llama_cpp', kind: '', color: '', notes: '' })}>
     <Icon name="plus" size={15} />
-    {t('Добавить папку')}
+    {t('Добавить движок')}
   </button>
 </div>
 
@@ -276,7 +299,7 @@
     >
       {#snippet action()}
         <button class="primary" onclick={() => openGithubTab()}><Icon name="download" size={15} /> {t('Скачать с GitHub')}</button>
-        <button onclick={() => (form = { name: '', dir: '', engine: 'llama_cpp', kind: '', color: '', notes: '' })}><Icon name="folder" size={15} /> {t('Добавить папку')}</button>
+        <button onclick={() => (form = { name: '', dir: '', engine: 'llama_cpp', kind: '', color: '', notes: '' })}><Icon name="folder" size={15} /> {t('Добавить движок')}</button>
       {/snippet}
     </EmptyState>
   {:else}
@@ -356,7 +379,7 @@
         <EmptyState
           icon="download"
           title={t('Выберите источник')}
-          description={t('Выберите источник слева. Официальный llama.cpp и форки (например, с turbo3 или bonsai) публикуют готовые Windows-сборки в релизах.')}
+          description={t('Выберите источник слева. Официальный llama.cpp, RustingStrata и форки (например, с turbo3 или bonsai) публикуют готовые Windows-сборки в релизах.')}
         />
       {:else}
         <div class="row" style="margin-bottom:10px">
@@ -446,7 +469,7 @@
 {/if}
 
 {#if form}
-  <Modal title={form.id ? t('Изменить сборку') : t('Добавить сборку')} width="560px" onclose={() => (form = null)}>
+  <Modal title={form.id ? t('Изменить движок') : t('Добавить движок')} width="560px" onclose={() => (form = null)}>
     <div class="col">
       <div class="grid g2">
         <label class="field"><span>{t('Название')}</span><input bind:value={form.name} placeholder={form.engine === 'rusting_strata' ? 'RustingStrata v1.5' : 'llama.cpp CUDA b6500'} /></label>
@@ -459,16 +482,26 @@
       </div>
       <label class="field">
         <span>{form.engine === 'rusting_strata' ? t('Папка с rustingstrata.exe') : t('Папка с llama-server.exe')}</span>
-        <input bind:value={form.dir} placeholder={form.engine === 'rusting_strata' ? 'C:\\RustingStrata' : 'C:\\llama.cpp\\build\\bin\\Release'} />
+        <div class="row nw" style="gap:6px">
+          <input bind:value={form.dir} style="flex:1;min-width:0" placeholder={form.engine === 'rusting_strata' ? 'C:\\RustingStrata' : 'C:\\llama.cpp\\build\\bin\\Release'} />
+          <button type="button" disabled={busy.pick} onclick={browseDir} title={t('Выбрать папку')}>
+            {#if busy.pick}<span class="spin"></span>{:else}<Icon name="folder" size={14} />{/if}
+            {t('Обзор…')}
+          </button>
+        </div>
         {#if form.engine === 'rusting_strata'}
-          <span class="hint">{t('Один бинарник поддерживает CUDA (NVRTC) и Vulkan. Оставьте тип «Авто» для автовыбора CUDA→Vulkan.')}</span>
+          <span class="hint">{t('Один бинарник автоматически поддерживает CUDA (NVRTC) и Vulkan — выбор типа сборки не требуется.')}</span>
         {/if}
       </label>
-      <div class="grid g2">
-        <label class="field"><span>{t('Тип')}</span>
-          <select bind:value={form.kind}><option value="">{t('определить автоматически')}</option>{#each kinds as k}<option value={k}>{k}</option>{/each}</select></label>
-        <label class="field"><span>{t('Цвет')}</span><input type="color" bind:value={form.color} style="height:34px;padding:2px" /></label>
-      </div>
+      {#if form.engine === 'rusting_strata'}
+        <label class="field"><span>{t('Цвет')}</span><input type="color" bind:value={form.color} style="height:34px;padding:2px;max-width:120px" /></label>
+      {:else}
+        <div class="grid g2">
+          <label class="field"><span>{t('Тип')}</span>
+            <select bind:value={form.kind}><option value="">{t('определить автоматически')}</option>{#each kinds as k}<option value={k}>{k}</option>{/each}</select></label>
+          <label class="field"><span>{t('Цвет')}</span><input type="color" bind:value={form.color} style="height:34px;padding:2px" /></label>
+        </div>
+      {/if}
       <label class="field"><span>{t('Заметки')}</span><textarea rows="2" bind:value={form.notes} style="font-family:inherit"></textarea></label>
     </div>
     {#snippet footer()}

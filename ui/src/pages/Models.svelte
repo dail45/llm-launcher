@@ -5,6 +5,7 @@
   import { t } from '../lib/i18n.svelte'
   import { bytes, num, date } from '../lib/fmt'
   import { confirmDlg, promptDlg } from '../lib/dialog.svelte'
+  import { pickPath } from '../lib/pick'
   import { modelsView } from '../lib/viewState.svelte'
   import Modal from '../components/Modal.svelte'
   import Icon from '../components/Icon.svelte'
@@ -78,12 +79,18 @@
   }
 
   async function addDir() {
-    const path = await promptDlg(t('Папка с моделями'), '', t('Полный путь, например D:\\models. Подпапки сканируются.'))
+    const picked = await pickPath({ kind: 'dir', title: t('Папка с моделями') })
+    const path = picked.supported
+      ? picked.path
+      : await promptDlg(t('Папка с моделями'), '', t('Полный путь, например D:\\models. Подпапки сканируются.'))
     if (!path) return
     try { await api.post('/api/model-dirs', { path, recursive: true, enabled: true }); await scan() } catch (e) { app.err(e) }
   }
   async function addFile() {
-    const path = await promptDlg(t('Добавить файл .gguf'), '', t('Полный путь к файлу'))
+    const picked = await pickPath({ kind: 'file', title: t('Добавить файл .gguf'), filter_name: 'GGUF', ext: 'gguf' })
+    const path = picked.supported
+      ? picked.path
+      : await promptDlg(t('Добавить файл .gguf'), '', t('Полный путь к файлу'))
     if (!path) return
     try { await api.post('/api/models/add-file', { path }); load() } catch (e) { app.err(e) }
   }

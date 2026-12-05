@@ -51,6 +51,7 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/status", get(status))
         .route("/api/system", get(system))
         .route("/api/system/autostart", get(get_autostart).put(put_autostart))
+        .route("/api/system/pick-path", post(pick_path))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/events", get(events))
         .route("/api/jobs", get(jobs))
@@ -334,6 +335,72 @@ async fn put_autostart(_a: Admin, Json(r): Json<AutostartReq>) -> R<J> {
         return Err(ApiError::bad(String::from_utf8_lossy(&out.stderr).to_string()));
     }
     ok()
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct PickPathReq {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    start_dir: Option<String>,
+    #[serde(default)]
+    filter_name: Option<String>,
+    #[serde(default)]
+    ext: Option<String>,
+}
+async fn pick_path(State(app): State<AppRef>, _a: Admin, req: Request) -> R<J> {
+    let (parts, body) = req.into_parts();
+    let meta = req_meta(&app, &parts);
+    if !meta.local {
+        return j(json!({ "supported": false, "path": Value::Null }));
+    }
+    let bytes = axum::body::to_bytes(body, 1 << 16).await.map_err(|e| ApiError::bad(e.to_string()))?;
+    let r: PickPathReq = serde_json::from_slice(&bytes).map_err(|e| ApiError::bad(e.to_string()))?;
+    #[cfg(windows)]
+    {
+        let picked = tokio::task::spawn_blocking(move || {
+            let mut dlg = rfd::FileDialog::new();
+            if let Some(title) = r.title.as_deref().filter(|s| !s.is_empty()) {
+                dlg = dlg.set_title(title);
+            }
+            if let Some(start) = r.start_dir.as_deref().filter(|s| !s.is_empty()) {
+                let p = std::path::Path::new(start);
+                if p.is_dir() {
+                    dlg = dlg.set_directory(p);
+                }
+            }
+            match r.kind.as_str() {
+                "file" => {
+                    if let Some(ext) = r.ext.as_deref().filter(|s| !s.is_empty()) {
+                        let exts: Vec<&str> = ext
+                            .split(',')
+                            .map(|s| s.trim().trim_start_matches('.'))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !exts.is_empty() {
+                            dlg = dlg.add_filter(r.filter_name.as_deref().unwrap_or("Files"), &exts);
+                        }
+                    }
+                    dlg.pick_file()
+                }
+                _ => dlg.pick_folder(),
+            }
+        })
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+        j(json!({
+            "supported": true,
+            "path": picked.map(|p| p.to_string_lossy().to_string()),
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = r;
+        j(json!({ "supported": false, "path": Value::Null }))
+    }
 }
 
 const MASK: &str = "••••••••";

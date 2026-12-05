@@ -11,6 +11,40 @@ pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    #[default]
+    LlamaCpp,
+    RustingStrata,
+}
+
+impl EngineKind {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::LlamaCpp => "llama.cpp",
+            Self::RustingStrata => "RustingStrata",
+        }
+    }
+
+    pub fn guess(s: &str) -> Self {
+        let s = s.to_lowercase();
+        if s.contains("rustingstrata") || s.contains("strata") {
+            Self::RustingStrata
+        } else {
+            Self::LlamaCpp
+        }
+    }
+
+    pub fn supports_bench(&self) -> bool {
+        matches!(self, Self::LlamaCpp)
+    }
+
+    pub fn supports_perplexity(&self) -> bool {
+        matches!(self, Self::LlamaCpp)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
@@ -60,8 +94,10 @@ impl BackendKind {
 pub struct Backend {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub engine: EngineKind,
     pub kind: BackendKind,
-    /// Folder containing llama-server(.exe)
+    /// Folder containing engine server binary
     pub dir: String,
     pub server_bin: String,
     pub bench_bin: Option<String>,
@@ -237,6 +273,8 @@ pub struct GhSource {
     pub name: String,
     /// default asset name pattern (substring or regex)
     pub asset_pattern: String,
+    #[serde(default)]
+    pub engine: EngineKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,5 +418,27 @@ impl Settings {
             }
         }
         serde_json::from_value(base).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_backend_and_gh_source_default_to_llama_cpp() {
+        let old_backend = r#"{"id":"b1","name":"CUDA","kind":"cuda","dir":"C:/llama","server_bin":"C:/llama/llama-server.exe"}"#;
+        let b: Backend = serde_json::from_str(old_backend).unwrap();
+        assert_eq!(b.engine, EngineKind::LlamaCpp);
+
+        let old_gh = r#"{"id":"llama-cpp","repo":"ggml-org/llama.cpp","name":"llama.cpp","asset_pattern":"win"}"#;
+        let g: GhSource = serde_json::from_str(old_gh).unwrap();
+        assert_eq!(g.engine, EngineKind::LlamaCpp);
+
+        let strata_backend = r#"{"id":"b2","name":"Strata","engine":"rusting_strata","kind":"other","dir":"C:/strata"}"#;
+        let b2: Backend = serde_json::from_str(strata_backend).unwrap();
+        assert_eq!(b2.engine, EngineKind::RustingStrata);
+        assert_eq!(EngineKind::guess("RustingStudio/RustingStrata"), EngineKind::RustingStrata);
+        assert_eq!(EngineKind::guess("ggml-org/llama.cpp"), EngineKind::LlamaCpp);
     }
 }

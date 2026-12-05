@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -174,23 +174,49 @@ struct Guard {
     started: Instant,
     status: u16,
     tail: Arc<Mutex<Vec<u8>>>,
+    first_chunk_ms: Arc<AtomicI64>,
     ctx: LogCtx,
     stream: bool,
+}
+
+fn compute_ttft_ms(stream: bool, first_chunk_ms: i64, prompt_ms: Option<f64>, total_ms: i64, status: u16) -> i64 {
+    if stream {
+        if first_chunk_ms >= 0 {
+            first_chunk_ms
+        } else {
+            prompt_ms.map(|v| v.round().max(0.0) as i64).unwrap_or(0)
+        }
+    } else if let Some(v) = prompt_ms {
+        v.round().max(0.0) as i64
+    } else if status > 0 && status < 400 {
+        total_ms
+    } else {
+        0
+    }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         self.inst.active.fetch_sub(1, Ordering::Relaxed);
         self.inst.touch();
+        let total_ms = self.started.elapsed().as_millis() as i64;
         let tail = self.tail.lock().clone();
         let text = String::from_utf8_lossy(&tail);
+        let engine = self.inst.info.read().engine.display_name();
         let mut entry = json!({
             "alias": self.ctx.alias, "preset_id": self.inst.info.read().id, "principal": self.ctx.principal,
             "ip": self.ctx.ip, "path": self.ctx.path.split('?').next().unwrap_or(""), "status": self.status,
-            "ms": self.started.elapsed().as_millis() as u64, "stream": self.stream,
+            "ms": total_ms as u64, "stream": self.stream, "engine": engine,
         });
         // token usage from the final SSE chunk or the JSON body
         let u = extract_usage(&text);
+        let ttft_ms = compute_ttft_ms(
+            self.stream,
+            self.first_chunk_ms.load(Ordering::Relaxed),
+            u.prompt_ms,
+            total_ms,
+            self.status,
+        );
         if let Some(o) = entry.as_object_mut() {
             if let Some(v) = u.prompt {
                 o.insert("prompt_tokens".into(), json!(v));
@@ -206,6 +232,9 @@ impl Drop for Guard {
             }
             if let Some(v) = u.pp_tps {
                 o.insert("pp_tps".into(), json!(v));
+            }
+            if ttft_ms > 0 {
+                o.insert("ttft_ms".into(), json!(ttft_ms));
             }
             o.insert("user".into(), json!(self.ctx.user));
         }
@@ -234,8 +263,11 @@ impl Drop for Guard {
             prompt: u.prompt.unwrap_or(0) as i64,
             cached: u.cached.unwrap_or(0) as i64,
             completion: u.completion.unwrap_or(0) as i64,
-            ms: self.started.elapsed().as_millis() as i64,
+            ms: total_ms,
             tps: u.tps,
+            ttft_ms,
+            pp_tps: u.pp_tps.unwrap_or(0.0),
+            engine: engine.to_string(),
         };
         let days = self.app.settings.read().usage_retention_days;
         if let Err(e) = self.app.store.usage_insert(&row, days) {
@@ -253,6 +285,7 @@ pub struct Usage {
     pub completion: Option<u64>,
     pub tps: Option<f64>,
     pub pp_tps: Option<f64>,
+    pub prompt_ms: Option<f64>,
 }
 
 /// Parse the JSON value that follows the last occurrence of `"key":` in `text`.
@@ -292,6 +325,7 @@ pub fn extract_usage(text: &str) -> Usage {
         completion: u("completion_tokens").or_else(|| t("predicted_n").map(|x| x as u64)),
         tps: t("predicted_per_second"),
         pp_tps: t("prompt_per_second"),
+        prompt_ms: t("prompt_ms"),
     }
 }
 
@@ -366,7 +400,16 @@ pub async fn forward_raw(app: &AppRef, inst: Arc<Instance>, method: Method, path
     inst.touch();
     inst.info.write().requests_total += 1;
     let is_stream = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("stream").and_then(|s| s.as_bool())).unwrap_or(false);
-    let mut guard = Guard { app: app.clone(), inst: inst.clone(), started: Instant::now(), status: 0, tail: Arc::new(Mutex::new(vec![])), ctx, stream: is_stream };
+    let mut guard = Guard {
+        app: app.clone(),
+        inst: inst.clone(),
+        started: Instant::now(),
+        status: 0,
+        tail: Arc::new(Mutex::new(vec![])),
+        first_chunk_ms: Arc::new(AtomicI64::new(-1)),
+        ctx,
+        stream: is_stream,
+    };
 
     let client = reqwest::Client::new();
     let mut rb = client.request(reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST), &url);
@@ -380,7 +423,7 @@ pub async fn forward_raw(app: &AppRef, inst: Arc<Instance>, method: Method, path
         Ok(r) => r,
         Err(e) => {
             guard.status = 502;
-            return Err(format!("ошибка связи с llama-server: {e}"));
+            return Err(format!("ошибка связи с сервером модели: {e}"));
         }
     };
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -401,9 +444,19 @@ pub async fn forward_raw(app: &AppRef, inst: Arc<Instance>, method: Method, path
         out_headers.insert("cache-control", HeaderValue::from_static("no-cache"));
     }
     let tail = guard.tail.clone();
+    let first_chunk_ms = guard.first_chunk_ms.clone();
+    let started = guard.started;
     let stream = resp.bytes_stream().map(move |chunk| {
         let _g = &guard;
         if let Ok(c) = &chunk {
+            if !c.is_empty() {
+                let _ = first_chunk_ms.compare_exchange(
+                    -1,
+                    started.elapsed().as_millis() as i64,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
             let mut t = tail.lock();
             t.extend_from_slice(c);
             let len = t.len();
@@ -537,5 +590,26 @@ mod tests {
         let u = extract_usage(t);
         assert_eq!((u.prompt, u.cached, u.completion), (Some(5), Some(0), Some(2)));
         assert_eq!(extract_usage("garbage"), Usage::default());
+    }
+    #[test]
+    fn usage_extracts_prompt_ms_and_pp_tps() {
+        let t = r#"{"timings":{"prompt_n":64,"cache_n":36,"predicted_n":16,"prompt_ms":142.6,"prompt_per_second":448.8,"predicted_per_second":55.2}}"#;
+        let u = extract_usage(t);
+        assert_eq!(u.prompt, Some(100));
+        assert_eq!(u.cached, Some(36));
+        assert_eq!(u.completion, Some(16));
+        assert_eq!(u.prompt_ms, Some(142.6));
+        assert_eq!(u.pp_tps, Some(448.8));
+        assert_eq!(u.tps, Some(55.2));
+    }
+    #[test]
+    fn ttft_computation_cases() {
+        assert_eq!(compute_ttft_ms(true, 125, Some(200.0), 1500, 200), 125);
+        assert_eq!(compute_ttft_ms(true, -1, Some(199.6), 1500, 200), 200);
+        assert_eq!(compute_ttft_ms(true, -1, None, 1500, 200), 0);
+        assert_eq!(compute_ttft_ms(false, -1, Some(310.4), 1200, 200), 310);
+        assert_eq!(compute_ttft_ms(false, -1, None, 1200, 200), 1200);
+        assert_eq!(compute_ttft_ms(false, -1, None, 1200, 502), 0);
+        assert_eq!(compute_ttft_ms(false, -1, None, 1200, 0), 0);
     }
 }

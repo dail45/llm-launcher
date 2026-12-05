@@ -14,7 +14,7 @@ pub const DEFAULT_IGNORE: &[&str] = &[
     "discord", "telegram", "slack", "teams", "ms-teams", "zoom", "obs64", "obs", "steamwebhelper", "epicwebhelper", "code", "cursor", "windsurf",
     "searchhost", "shellexperiencehost", "startmenuexperiencehost", "textinputhost", "applicationframehost", "widgets", "nvcontainer",
     "nvidia overlay", "nvidia share", "nvidia app", "radeonsoftware", "amdrsserv", "wallpaper32", "wallpaper64", "lively", "rainmeter",
-    "llama-server", "llama-launcher", "launcherd", "llama-bench", "llama-perplexity", "photos", "vlc", "mpc-hc64", "potplayermini64",
+    "llama-server", "llama-launcher", "launcherd", "llama-bench", "llama-perplexity", "rustingstrata", "rustingstrata-windows-x86_64", "photos", "vlc", "mpc-hc64", "potplayermini64",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

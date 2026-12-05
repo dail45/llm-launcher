@@ -59,6 +59,9 @@ pub fn start(app: Arc<App>, req: BenchReq) -> Result<String> {
 
 async fn run_one(app: &App, model: &crate::types::Model, bid: &str, set: &BTreeMap<String, Value>, req: &BenchReq) -> Result<BenchRun> {
     let b = app.backend(bid)?;
+    if b.engine == crate::types::EngineKind::RustingStrata {
+        anyhow::bail!("llama-bench не поддерживается для RustingStrata (поддержка rustingstrata bench запланирована)");
+    }
     let bin = b.bench_bin.clone().context("в этой сборке нет llama-bench")?;
     let pp = req.pp.unwrap_or(512);
     let tg = req.tg.unwrap_or(128);

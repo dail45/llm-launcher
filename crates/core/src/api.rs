@@ -98,6 +98,7 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/instances", get(list_instances))
         .route("/api/instances/{id}", delete(remove_instance))
         .route("/api/instances/{id}/logs", get(instance_logs))
+        .route("/api/instances/{id}/strata-stats", get(instance_strata_stats))
         .route("/api/instances/{id}/stop", post(stop_instance))
         .route("/api/instances/{id}/pin", post(pin_instance))
         .route("/api/instances/stop-all", post(stop_all))
@@ -433,12 +434,15 @@ async fn list_backends(State(app): State<AppRef>, _a: Admin) -> R<J> {
 struct BackendReq {
     name: String,
     dir: String,
+    #[serde(default)]
+    engine: Option<EngineKind>,
     kind: Option<BackendKind>,
     color: Option<String>,
     notes: Option<String>,
 }
 async fn add_backend(State(app): State<AppRef>, _a: Admin, Json(r): Json<BackendReq>) -> R<J> {
-    let mut b = crate::backends::new_backend(&r.name, &r.dir);
+    let engine = r.engine.unwrap_or(EngineKind::LlamaCpp);
+    let mut b = crate::backends::new_backend_with_engine(&r.name, &r.dir, engine);
     if let Some(k) = r.kind {
         b.kind = k;
     }
@@ -456,15 +460,19 @@ async fn add_backend(State(app): State<AppRef>, _a: Admin, Json(r): Json<Backend
 async fn update_backend(State(app): State<AppRef>, _a: Admin, Path(id): Path<String>, Json(r): Json<BackendReq>) -> R<J> {
     let mut b = app.backend(&id)?;
     let dir_changed = b.dir != r.dir;
+    let engine_changed = r.engine.is_some_and(|e| e != b.engine);
     b.name = r.name;
     b.dir = r.dir;
+    if let Some(e) = r.engine {
+        b.engine = e;
+    }
     if let Some(k) = r.kind {
         b.kind = k;
     }
     b.color = r.color;
     b.notes = r.notes.unwrap_or_default();
     app.store.put("backends", &id, &b)?;
-    if dir_changed {
+    if dir_changed || engine_changed {
         return j(app.rescan_backend(&id).await?);
     }
     j(b)
@@ -509,6 +517,15 @@ async fn gh_sources(State(app): State<AppRef>, _a: Admin) -> R<J> {
         for s in crate::github::default_sources() {
             app.store.put("gh_sources", &s.id, &s)?;
         }
+        app.store.kv_set("seeded_rustingstrata_source", &true)?;
+        v = app.store.list("gh_sources")?;
+    } else if !app.store.kv_get::<bool>("seeded_rustingstrata_source")?.unwrap_or(false) {
+        if !v.iter().any(|s| s.repo.eq_ignore_ascii_case("RustingStudio/RustingStrata")) {
+            if let Some(rs) = crate::github::default_sources().into_iter().find(|s| s.engine == EngineKind::RustingStrata) {
+                app.store.put("gh_sources", &rs.id, &rs)?;
+            }
+        }
+        app.store.kv_set("seeded_rustingstrata_source", &true)?;
         v = app.store.list("gh_sources")?;
     }
     j(v)
@@ -547,6 +564,8 @@ struct GhInstallReq {
     #[serde(default)]
     extra_urls: Vec<String>,
     name: Option<String>,
+    #[serde(default)]
+    engine: Option<EngineKind>,
 }
 async fn gh_install(State(app): State<AppRef>, _a: Admin, Json(r): Json<GhInstallReq>) -> R<J> {
     for u in std::iter::once(&r.asset_url).chain(r.extra_urls.iter()) {
@@ -554,7 +573,18 @@ async fn gh_install(State(app): State<AppRef>, _a: Admin, Json(r): Json<GhInstal
             return Err(ApiError::bad("разрешены только ссылки GitHub"));
         }
     }
-    let id = crate::github::install(app.clone(), crate::github::InstallReq { repo: r.repo, tag: r.tag, asset_name: r.asset_name, asset_url: r.asset_url, extra_urls: r.extra_urls, name: r.name });
+    let id = crate::github::install(
+        app.clone(),
+        crate::github::InstallReq {
+            repo: r.repo,
+            tag: r.tag,
+            asset_name: r.asset_name,
+            asset_url: r.asset_url,
+            extra_urls: r.extra_urls,
+            name: r.name,
+            engine: r.engine,
+        },
+    );
     j(json!({"job_id": id}))
 }
 async fn gh_updates(State(app): State<AppRef>, _a: Admin) -> R<J> {
@@ -769,7 +799,7 @@ struct ImportReq {
 async fn import_command(State(app): State<AppRef>, _a: Admin, Json(r): Json<ImportReq>) -> R<J> {
     let b = app.backend(&r.backend_id)?;
     let schema: Arc<ParamSchema> = app.schema(&b).ok_or_else(|| ApiError::bad("сборка не просканирована"))?;
-    let imp = args::import_command(&r.command, &schema);
+    let imp = args::import_command_for(b.engine, &r.command, &schema);
     let models: Vec<Model> = app.store.list("models")?;
     let find = |p: &Option<String>| -> Option<String> {
         let p = p.as_ref()?;
@@ -865,6 +895,9 @@ async fn stop_preset(State(app): State<AppRef>, _a: Admin, Path(id): Path<String
 }
 async fn calibrate(State(app): State<AppRef>, _a: Admin, Path(id): Path<String>) -> R<J> {
     let p = app.preset(&id)?;
+    if app.backend(&p.backend_id)?.engine == EngineKind::RustingStrata {
+        return Err(ApiError::bad("Калибровка VRAM через NVML доступна только для llama.cpp; RustingStrata управляет кэшем экспертов автоматически"));
+    }
     let inst = app.pm.get(&id).ok_or_else(|| ApiError::bad("пресет не запущен"))?;
     let actual = inst.info.read().vram_bytes.ok_or_else(|| ApiError::bad("фактическое потребление VRAM недоступно (нужен NVML)"))?;
     let est = app.estimate_preset(&p, true)?;
@@ -967,19 +1000,29 @@ async fn mem_estimate(State(app): State<AppRef>, _a: Admin, Json(r): Json<MemReq
             }
         }
     }
-    let mut inp = args::mem_input_from_preset(&p, schema.as_deref(), devices);
+    let mut inp = args::mem_input_from_preset(&p, backend.engine, schema.as_deref(), devices);
     app.fill_mem_defaults(&mut inp, &backend);
     inp.extra_gpu_bytes = est.devices.iter().map(|d| d.usage.extra).sum();
     let (info, t, size) = (&model.info, &model.tensors, model.size);
     let has_gpu = !inp.devices.is_empty();
-    j(json!({
-        "estimate": est,
-        "autofit": {
+    let autofit = match backend.engine {
+        EngineKind::LlamaCpp => json!({
             "ngl": if has_gpu { Some(memory::autofit_ngl(info, t, size, &inp)) } else { None },
             "ctx": memory::autofit_ctx(info, t, size, &inp),
             "n_cpu_moe": if has_gpu { memory::autofit_ncpumoe(info, t, size, &inp) } else { None },
             "tensor_split": if inp.devices.len() > 1 { Some(memory::autofit_split(&inp)) } else { None },
-        },
+        }),
+        EngineKind::RustingStrata => json!({
+            "ngl": Value::Null,
+            "ctx": memory::autofit_strata_ctx(info, t, size, &inp),
+            "n_cpu_moe": Value::Null,
+            "tensor_split": Value::Null,
+            "kv": memory::autofit_strata_kv(info, t, size, &inp),
+        }),
+    };
+    j(json!({
+        "estimate": est,
+        "autofit": autofit,
         "model": { "n_layers": info.n_layers, "ctx_max": info.ctx_max, "n_expert": info.n_expert, "arch": info.arch },
         "running": running,
     }))
@@ -995,6 +1038,28 @@ struct TailQ {
 }
 async fn instance_logs(State(app): State<AppRef>, _a: Admin, Path(id): Path<String>, Query(q): Query<TailQ>) -> R<J> {
     j(app.instance_logs(&id, q.tail.unwrap_or(1000))?)
+}
+async fn instance_strata_stats(State(app): State<AppRef>, _a: Admin, Path(id): Path<String>) -> R<J> {
+    let inst = app.pm.get(&id).ok_or_else(|| ApiError::not_found("инстанс не найден"))?;
+    if !inst.state().is_alive() {
+        return Err(ApiError::bad("инстанс не запущен"));
+    }
+    if inst.info.read().engine != EngineKind::RustingStrata {
+        return Err(ApiError::bad("доступно только для RustingStrata"));
+    }
+    let url = format!("{}/api/stats", inst.base_url());
+    let resp = app
+        .http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        .map_err(|e| ApiError::bad(format!("не удалось получить статистику Strata: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(ApiError::bad(format!("Strata /api/stats вернул статус {}", resp.status())));
+    }
+    let v: Value = resp.json().await.map_err(|e| ApiError::bad(format!("некорректный JSON от Strata: {e}")))?;
+    j(v)
 }
 async fn stop_instance(State(app): State<AppRef>, _a: Admin, Path(id): Path<String>) -> R<J> {
     app.pm.stop(&id).await?;
@@ -1262,7 +1327,7 @@ struct RangeQ {
 }
 async fn analytics_export(State(app): State<AppRef>, _a: Admin, Query(q): Query<RangeQ>) -> R<Response> {
     let rows = app.store.usage_rows(q.from, q.to)?;
-    let cols = ["ts", "preset", "model", "alias", "user", "ip", "path", "status", "prompt", "cached", "completion", "ms", "tps"];
+    let cols = ["ts", "preset", "model", "alias", "user", "ip", "path", "status", "prompt", "cached", "completion", "ms", "tps", "ttft_ms", "pp_tps", "engine"];
     let mut out = cols.join(",") + "\n";
     for r in rows {
         let line: Vec<String> = cols

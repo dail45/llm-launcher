@@ -1,5 +1,6 @@
 //! Parses `llama-server --help` output into a parameter schema, so the UI form
 //! always matches the exact build (official or fork).
+use crate::types::EngineKind;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -62,7 +63,11 @@ static RE_ENV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(env:\s*([A-Z0-9
 static RE_ALLOWED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"allowed values:\s*([^(]+)").unwrap());
 static RE_SECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-{3,}\s*(.+?)\s*-{3,}\s*$").unwrap());
 
-/// Params shown in "basic" mode.
+static RE_CLAP_DEFAULT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[default:\s*([^\]]+)\]").unwrap());
+static RE_CLAP_POSSIBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[possible values:\s*([^\]]+)\]").unwrap());
+static RE_CLAP_ENV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[env:\s*([A-Z0-9_]+)(?:=[^\]]*)?\]").unwrap());
+
+/// Params shown in "basic" mode for llama.cpp.
 pub const BASIC: &[&str] = &[
     "--ctx-size", "--n-gpu-layers", "--gpu-layers", "--threads", "--batch-size", "--ubatch-size",
     "--flash-attn", "--cache-type-k", "--cache-type-v", "--parallel", "--n-cpu-moe", "--mlock",
@@ -71,6 +76,41 @@ pub const BASIC: &[&str] = &[
     "--n-predict", "--reasoning-budget", "--override-tensor", "--cpu-moe", "--kv-unified", "--swa-full",
     "--device", "--mmproj", "--model-draft", "--lora", "--chat-template", "--seed",
 ];
+
+/// Params shown in "basic" mode for RustingStrata.
+pub const BASIC_STRATA: &[&str] = &[
+    "--gpu", "--backend", "--ctx", "--kv", "--vram-margin", "--mtp", "--parallel", "--threads",
+    "--chunk", "--temp", "--think", "--preserve-thinking", "--thinking-budget", "--cache-ram",
+    "--fast-cpu", "--fixed-experts", "--arena", "--tail-skip", "--spec-type",
+];
+
+pub fn parse_help_for(engine: EngineKind, text: &str) -> ParamSchema {
+    match engine {
+        EngineKind::LlamaCpp => parse_help(text),
+        EngineKind::RustingStrata => parse_clap_help(text),
+    }
+}
+
+fn group_for_strata(id: &str) -> String {
+    let g = |s: &str| s.to_string();
+    let k = id.trim_start_matches('-');
+    let has = |keys: &[&str]| keys.iter().any(|x| k.contains(x));
+    if matches!(k, "gpu" | "backend" | "device" | "fast-cpu" | "threads" | "cpu-frac" | "prefill-cpu") {
+        g("GPU / Compute")
+    } else if has(&["vram", "expert", "arena", "cache-ram", "ram-margin", "max-ram", "host-share", "tail-skip", "ple"]) {
+        g("MoE и память")
+    } else if matches!(k, "ctx" | "kv" | "k" | "v" | "chunk" | "short" | "parallel" | "slot-save-path") || has(&["kv-", "ctx"]) {
+        g("Контекст и KV-кэш")
+    } else if has(&["mtp", "spec", "draft"]) {
+        g("Speculative (MTP)")
+    } else if has(&["think", "temp", "top-p", "top-k", "min-p", "repeat", "presence", "frequency", "penalty", "dry", "seed", "max-tokens"]) {
+        g("Сэмплинг и thinking")
+    } else if has(&["addr", "alias", "api-key", "webui", "open", "models-dir", "auto-unload", "max-waiting", "cors", "timeout", "log"]) {
+        g("Сервер")
+    } else {
+        g("Прочее")
+    }
+}
 
 fn group_for(id: &str, section: &str) -> String {
     let g = |s: &str| s.to_string();
@@ -341,6 +381,240 @@ fn build_param(flags: Vec<String>, hint: Option<String>, desc: String, section: 
     })
 }
 
+/// Parse clap 4 `--help` output (e.g. `rustingstrata serve --help`).
+pub fn parse_clap_help(text: &str) -> ParamSchema {
+    let mut params: Vec<ParamDef> = vec![];
+    let has_options_hdr = text.lines().any(|l| l.trim().eq_ignore_ascii_case("Options:"));
+    let mut in_options = !has_options_hdr;
+    let mut cur: Option<(Vec<String>, Option<String>, String)> = None;
+
+    let flush = |cur: &mut Option<(Vec<String>, Option<String>, String)>, params: &mut Vec<ParamDef>| {
+        if let Some((flags, hint, desc)) = cur.take() {
+            if let Some(p) = build_clap_param(flags, hint, desc) {
+                if !params.iter().any(|x| x.id == p.id) {
+                    params.push(p);
+                }
+            }
+        }
+    };
+
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+
+        if !in_options {
+            if indent == 0 && trimmed.eq_ignore_ascii_case("Options:") {
+                in_options = true;
+            }
+            continue;
+        }
+
+        // Stop at next top-level clap section header (e.g. "Commands:", "Arguments:")
+        if indent == 0 && !trimmed.is_empty() && trimmed.ends_with(':') && !trimmed.starts_with('-') {
+            flush(&mut cur, &mut params);
+            if trimmed.eq_ignore_ascii_case("Options:") {
+                continue;
+            }
+            in_options = false;
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Clap option lines start with 2 spaces (with short flag) or 6 spaces (long flag only) and '-'
+        if (1..=6).contains(&indent) && trimmed.starts_with('-') {
+            if let Some((fp, desc)) = split_flags_and_desc(line) {
+                flush(&mut cur, &mut params);
+                let (flags, hint) = parse_clap_flag_part(&fp);
+                if !flags.is_empty() {
+                    cur = Some((flags, hint, desc));
+                }
+                continue;
+            }
+        }
+
+        if let Some((_, _, d)) = cur.as_mut() {
+            if !d.is_empty() {
+                d.push('\n');
+            }
+            d.push_str(trimmed);
+        }
+    }
+    flush(&mut cur, &mut params);
+    ParamSchema { params }
+}
+
+fn parse_clap_flag_part(part: &str) -> (Vec<String>, Option<String>) {
+    let (raw_flags, mut hint) = parse_flag_part(part);
+    let mut flags = Vec::with_capacity(raw_flags.len());
+    for f in raw_flags {
+        if let Some(idx) = f.find("[=").or_else(|| f.find('=')) {
+            let (flag, val) = f.split_at(idx);
+            flags.push(flag.to_string());
+            if hint.is_none() {
+                hint = Some(val.trim_start_matches('=').to_string());
+            }
+        } else {
+            flags.push(f);
+        }
+    }
+    (flags, hint)
+}
+
+fn build_clap_param(flags: Vec<String>, hint: Option<String>, desc: String) -> Option<ParamDef> {
+    let id = flags
+        .iter()
+        .find(|f| f.starts_with("--"))
+        .or(flags.first())
+        .cloned()?;
+    if matches!(id.as_str(), "--help" | "--version" | "-h" | "-V") {
+        return None;
+    }
+
+    let mut default = RE_CLAP_DEFAULT
+        .captures(&desc)
+        .map(|c| c[1].trim().trim_matches('\'').trim_matches('"').to_string());
+    let env = RE_CLAP_ENV.captures(&desc).map(|c| c[1].to_string());
+
+    let mut choices: Vec<String> = vec![];
+    if let Some(c) = RE_CLAP_POSSIBLE.captures(&desc) {
+        choices = c[1]
+            .split(',')
+            .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if choices.is_empty() {
+        if let Some(h) = &hint {
+            choices = choices_from_hint(h);
+        }
+    }
+
+    // Known RustingStrata enum/choice flags
+    if choices.is_empty() {
+        match id.as_str() {
+            "--backend" => {
+                choices = vec!["cuda".into(), "vulkan".into(), "hip".into()];
+            }
+            "--kv" | "--k" | "--v" => {
+                choices = vec![
+                    "f16".into(), "q8".into(), "q4".into(), "q2".into(),
+                    "turbo4".into(), "turbo4-3".into(), "turbo4-2".into(),
+                    "turbo3".into(), "turbo2".into(), "turbo3-2".into(),
+                ];
+            }
+            "--think" | "--preserve-thinking" => {
+                choices = vec!["true".into(), "false".into()];
+                if default.is_none() {
+                    default = Some("true".into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_strata_int = |id: &str| {
+        matches!(
+            id,
+            "--ctx"
+                | "--chunk"
+                | "--short"
+                | "--parallel"
+                | "--threads"
+                | "--mtp"
+                | "--vram-margin"
+                | "--tail-skip"
+                | "--host-share"
+                | "--cache-ram"
+                | "--ram-margin"
+                | "--max-ram"
+                | "--thinking-budget"
+                | "--spec-draft-n-max"
+                | "--auto-unload"
+                | "--max-tokens"
+                | "--max-waiting"
+                | "--seed"
+                | "--top-k"
+                | "--penalty-last-n"
+        )
+    };
+    let is_strata_float = |id: &str| {
+        matches!(
+            id,
+            "--temp"
+                | "--top-p"
+                | "--min-p"
+                | "--repeat-penalty"
+                | "--presence-penalty"
+                | "--frequency-penalty"
+                | "--cpu-frac"
+        ) || id.starts_with("--dry-")
+    };
+    let is_strata_path = |id: &str| {
+        matches!(
+            id,
+            "--ple" | "--mtp-model" | "--slot-save-path" | "--model" | "--mmproj" | "--draft-model" | "--lora"
+        )
+    };
+
+    let kind = if matches!(id.as_str(), "--think" | "--preserve-thinking") {
+        ParamKind::Choice
+    } else if hint.is_none() && choices.is_empty() {
+        ParamKind::Flag
+    } else if !choices.is_empty() {
+        ParamKind::Choice
+    } else if is_strata_path(&id) {
+        ParamKind::Path
+    } else if is_strata_int(&id) {
+        ParamKind::Int
+    } else if is_strata_float(&id) {
+        ParamKind::Float
+    } else if let Some(h) = &hint {
+        let hu = h.trim_matches(|c| matches!(c, '<' | '>' | '[' | ']')).to_uppercase();
+        if hu.contains("PATH") || hu.contains("DIR") || hu.contains("FILE") {
+            ParamKind::Path
+        } else if matches!(hu.as_str(), "N" | "MB" | "SEC" | "TOKENS" | "PORT" | "SEED" | "SIZE") {
+            ParamKind::Int
+        } else if let Some(d) = &default {
+            if d.parse::<i64>().is_ok() && !d.contains('.') {
+                ParamKind::Int
+            } else if d.parse::<f64>().is_ok() {
+                ParamKind::Float
+            } else {
+                ParamKind::Text
+            }
+        } else {
+            ParamKind::Text
+        }
+    } else {
+        ParamKind::Text
+    };
+
+    let dl = desc.to_lowercase();
+    let repeatable = dl.contains("multiple times") || dl.contains("can be repeated") || id == "--lora";
+    let group = group_for_strata(&id);
+    let basic = BASIC_STRATA.contains(&id.as_str());
+
+    Some(ParamDef {
+        id,
+        flags,
+        neg_flag: None,
+        value_hint: hint,
+        kind,
+        choices,
+        default,
+        env,
+        description: desc,
+        section: "serve".to_string(),
+        group,
+        repeatable,
+        basic,
+    })
+}
+
 /// Parse `--list-devices` output: lines like `  CUDA0: NVIDIA GeForce RTX 4090 (24563 MiB, 23000 MiB free)`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BackendDevice {
@@ -507,5 +781,85 @@ mod tests {
     fn cmdline() {
         let t = split_command_line(r#"llama-server.exe -m "C:\models\my model.gguf" -c 8192 --jinja"#);
         assert_eq!(t, vec!["llama-server.exe", "-m", r"C:\models\my model.gguf", "-c", "8192", "--jinja"]);
+    }
+
+    #[test]
+    fn parses_clap_strata_help() {
+        let sample = r#"Start OpenAI / Anthropic compatible HTTP server
+
+Usage: rustingstrata serve [OPTIONS] --model <PATH>
+
+Options:
+  -m, --model <PATH>
+          Path to GGUF model file
+      --gpu
+          Enable GPU inference (auto-selects CUDA or Vulkan)
+      --backend <BACKEND>
+          Force compute backend [possible values: cuda, vulkan, hip]
+      --ctx <N>
+          Context size in tokens [default: 4096]
+      --kv <TYPE>
+          KV cache quantization type [default: f16]
+      --vram-margin <MB>
+          VRAM headroom reserved for OS [default: 512]
+      --mtp [<N>]
+          Multi-token prediction draft steps (0 = off)
+      --think [<BOOL>]
+          Enable thinking mode [default: true]
+      --temp <FLOAT>
+          Sampling temperature [default: 0.7]
+      --cache-ram <MB>
+          Host RAM conversation cache [default: 4096] [env: STRATA_CACHE_RAM=4096]
+  -h, --help
+          Print help
+  -V, --version
+          Print version
+"#;
+        let s = parse_help_for(EngineKind::RustingStrata, sample);
+        assert!(s.find("--help").is_none());
+        assert!(s.find("--version").is_none());
+
+        let m = s.find("-m").unwrap();
+        assert_eq!(m.id, "--model");
+        assert_eq!(m.kind, ParamKind::Path);
+
+        let gpu = s.find("--gpu").unwrap();
+        assert_eq!(gpu.kind, ParamKind::Flag);
+        assert!(gpu.basic);
+        assert_eq!(gpu.group, "GPU / Compute");
+
+        let backend = s.find("--backend").unwrap();
+        assert_eq!(backend.kind, ParamKind::Choice);
+        assert_eq!(backend.choices, vec!["cuda", "vulkan", "hip"]);
+
+        let ctx = s.find("--ctx").unwrap();
+        assert_eq!(ctx.kind, ParamKind::Int);
+        assert_eq!(ctx.default.as_deref(), Some("4096"));
+        assert_eq!(ctx.group, "Контекст и KV-кэш");
+
+        let kv = s.find("--kv").unwrap();
+        assert_eq!(kv.kind, ParamKind::Choice);
+        assert!(kv.choices.contains(&"turbo4".to_string()));
+        assert_eq!(kv.default.as_deref(), Some("f16"));
+
+        let vram = s.find("--vram-margin").unwrap();
+        assert_eq!(vram.kind, ParamKind::Int);
+        assert_eq!(vram.default.as_deref(), Some("512"));
+        assert_eq!(vram.group, "MoE и память");
+
+        let mtp = s.find("--mtp").unwrap();
+        assert_eq!(mtp.kind, ParamKind::Int);
+        assert_eq!(mtp.group, "Speculative (MTP)");
+
+        let think = s.find("--think").unwrap();
+        assert_eq!(think.kind, ParamKind::Choice);
+        assert_eq!(think.choices, vec!["true", "false"]);
+        assert_eq!(think.default.as_deref(), Some("true"));
+
+        let temp = s.find("--temp").unwrap();
+        assert_eq!(temp.kind, ParamKind::Float);
+
+        let cache = s.find("--cache-ram").unwrap();
+        assert_eq!(cache.env.as_deref(), Some("STRATA_CACHE_RAM"));
     }
 }

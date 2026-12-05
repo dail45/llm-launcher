@@ -397,7 +397,7 @@ pub async fn messages(State(app): State<AppRef>, req: Request) -> Response {
         let body: Vec<u8> = up.body.filter_map(|c| async move { c.ok() }).collect::<Vec<_>>().await.concat();
         let v: Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
-            Err(e) => return err(StatusCode::BAD_GATEWAY, "api_error", &format!("некорректный ответ llama-server: {e}")),
+            Err(e) => return err(StatusCode::BAD_GATEWAY, "api_error", &format!("некорректный ответ сервера модели: {e}")),
         };
         return Json(from_openai(&v, &model)).into_response();
     }
@@ -433,6 +433,38 @@ pub async fn count_tokens(State(app): State<AppRef>, req: Request) -> Response {
     let fallback = || Json(json!({"input_tokens": (oai.to_string().len() / 4) as u64})).into_response();
     let client = reqwest::Client::new();
     let base = inst.base_url();
+    let engine = inst.info.read().engine;
+    if engine == crate::types::EngineKind::RustingStrata {
+        if let Ok(r) = client.post(format!("{base}/v1/messages/count_tokens")).json(&v).send().await {
+            if r.status().is_success() {
+                if let Ok(cv) = r.json::<Value>().await {
+                    if let Some(n) = cv.get("input_tokens").and_then(|x| x.as_u64()) {
+                        return Json(json!({"input_tokens": n})).into_response();
+                    }
+                }
+            }
+        }
+        // Fallback for own-forward Strata models: tokenize concatenated message text via /tokenize
+        let mut text = String::new();
+        if let Some(msgs) = oai.get("messages").and_then(|m| m.as_array()) {
+            for m in msgs {
+                if let Some(c) = m.get("content").and_then(|x| x.as_str()) {
+                    text.push_str(c);
+                    text.push('\n');
+                }
+            }
+        }
+        if let Ok(r) = client.post(format!("{base}/tokenize")).json(&json!({"content": text})).send().await {
+            if r.status().is_success() {
+                if let Ok(tv) = r.json::<Value>().await {
+                    if let Some(n) = tv.get("tokens").and_then(|t| t.as_array()).map(|a| a.len()) {
+                        return Json(json!({"input_tokens": n})).into_response();
+                    }
+                }
+            }
+        }
+        return fallback();
+    }
     let tmpl = client.post(format!("{base}/apply-template")).json(&json!({"messages": oai["messages"], "tools": oai.get("tools")})).send().await;
     let Ok(Ok(t)) = (match tmpl {
         Ok(r) => Ok(r.json::<Value>().await),

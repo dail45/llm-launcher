@@ -50,6 +50,14 @@ pub struct MemInput {
     pub compute_coef: f64,
     pub custom_cache_bits: BTreeMap<String, f64>,
     pub mmap: bool,
+    #[serde(default)]
+    pub strata_gpu: bool,
+    #[serde(default)]
+    pub strata_arena: bool,
+    #[serde(default)]
+    pub strata_cache_ram_bytes: u64,
+    #[serde(default)]
+    pub strata_vram_margin_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -98,6 +106,8 @@ pub struct Estimate {
     pub kv_per_token_bytes: f64,
     pub fit: Fit,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub moe_vram_pct: Option<f32>,
 }
 
 pub fn cache_bits(t: &str, custom: &BTreeMap<String, f64>) -> (f64, bool) {
@@ -108,12 +118,17 @@ pub fn cache_bits(t: &str, custom: &BTreeMap<String, f64>) -> (f64, bool) {
     let b = match t.as_str() {
         "f32" => 32.0,
         "f16" | "bf16" | "" => 16.0,
-        "q8_0" => 8.5,
+        "q8_0" | "q8" => 8.5,
         "q8_1" => 9.0,
         "q5_1" => 6.0,
         "q5_0" => 5.5,
         "q4_1" => 5.0,
-        "q4_0" | "iq4_nl" => 4.5,
+        "q4_0" | "iq4_nl" | "q4" | "turbo4" => 4.5,
+        "turbo4-3" => 4.0,
+        "turbo4-2" => 3.5,
+        "turbo3" => 3.25,
+        "turbo3-2" => 2.75,
+        "q2" | "turbo2" => 2.25,
         _ => {
             // try to infer bits from a digit in the name (e.g. "turbo3", "q3_k")
             let d = t.chars().find(|c| c.is_ascii_digit()).and_then(|c| c.to_digit(10));
@@ -398,7 +413,279 @@ pub fn estimate(info: &ModelInfo, tensors: &[TensorLite], file_size: u64, inp: &
         cpu_fit,
         fit: worst,
         warnings,
+        moe_vram_pct: None,
     }
+}
+
+/// MoE-aware VRAM / RAM estimator for RustingStrata.
+pub fn estimate_strata(info: &ModelInfo, tensors: &[TensorLite], file_size: u64, inp: &MemInput) -> Estimate {
+    let mut warnings = vec![];
+    let tensors = tensors_or_synth(info, tensors, file_size);
+    let nl = info.n_layers as usize;
+    let ndev = inp.devices.len();
+    let n_ctx = if inp.n_ctx == 0 { info.ctx_max.unwrap_or(4096) } else { inp.n_ctx };
+    if let Some(m) = info.ctx_max {
+        if n_ctx > m {
+            warnings.push(format!("Контекст {n_ctx} больше обученного ({m})"));
+        }
+    }
+
+    let mut expert_bytes = 0u64;
+    let mut non_expert_bytes = 0u64;
+    for t in &tensors {
+        if t.n.contains("_exps") {
+            expert_bytes += t.b;
+        } else {
+            non_expert_bytes += t.b;
+        }
+    }
+
+    let (kb, kexact) = cache_bits(&inp.cache_k, &inp.custom_cache_bits);
+    let (vb, vexact) = cache_bits(&inp.cache_v, &inp.custom_cache_bits);
+    if !kexact || !vexact {
+        warnings.push("Неизвестный тип KV-кэша — размер оценён приблизительно".into());
+    }
+    let parallel = inp.parallel.max(1);
+    let mut kv_bytes = 0u64;
+    let mut kv_per_token = 0.0f64;
+    for i in 0..nl {
+        let hkv = info.n_head_kv.get(i).copied().unwrap_or(info.n_head);
+        let (k_el, v_el) = if let Some(r) = info.kv_lora_rank {
+            let rope = info.rope_dim.unwrap_or(64);
+            (r + rope, 0)
+        } else {
+            (hkv * info.head_dim_k, hkv * info.head_dim_v)
+        };
+        let per_tok = (k_el as f64 * kb + v_el as f64 * vb) / 8.0;
+        let cells = if is_swa_layer(info, i) {
+            (info.sliding_window.unwrap_or(n_ctx) * parallel).min(n_ctx * parallel)
+        } else {
+            n_ctx * parallel
+        };
+        if hkv == 0 && info.ssm_d_state.is_some() {
+            let di = info.ssm_d_inner.unwrap_or(info.n_embd * 2);
+            let ds = info.ssm_d_state.unwrap_or(16);
+            let dc = info.ssm_d_conv.unwrap_or(4);
+            let ng = info.ssm_n_group.unwrap_or(1);
+            kv_bytes += ((dc.saturating_sub(1)) * (di + 2 * ng * ds) + ds * di) * 4 * parallel;
+        } else {
+            kv_per_token += per_tok;
+            kv_bytes += (per_tok * cells as f64) as u64;
+        }
+    }
+
+    let coef = if inp.compute_coef > 0.0 { inp.compute_coef } else { 1.0 };
+    let compute_total = ((512.0 * MIB) * coef) as u64;
+    let margin = inp.strata_vram_margin_bytes.unwrap_or(inp.margin_bytes);
+
+    let fit_of = |need: u64, free: u64, m: u64| -> Fit {
+        let avail = free.saturating_sub(m);
+        if need as f64 <= avail as f64 * 0.9 {
+            Fit::Good
+        } else if need <= avail {
+            Fit::Tight
+        } else {
+            Fit::No
+        }
+    };
+
+    if !inp.strata_gpu || ndev == 0 {
+        let mut cpu = Usage::default();
+        cpu.weights = if inp.strata_arena {
+            file_size.max(non_expert_bytes + expert_bytes)
+        } else {
+            non_expert_bytes + expert_bytes
+        };
+        cpu.kv = kv_bytes + inp.strata_cache_ram_bytes;
+        cpu.compute = compute_total;
+        cpu.extra = inp.extra_gpu_bytes;
+        let cpu_total = cpu.total();
+        let cpu_fit = if inp.ram_free_bytes == 0 { Fit::Good } else { fit_of(cpu_total, inp.ram_free_bytes, 0) };
+        let devices = inp
+            .devices
+            .iter()
+            .map(|d| DeviceEstimate {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                usage: Usage::default(),
+                total: d.total_bytes,
+                free: d.free_bytes,
+                layers: 0,
+                fit: Fit::Good,
+            })
+            .collect();
+        return Estimate {
+            devices,
+            cpu,
+            cpu_total,
+            ram_free: inp.ram_free_bytes,
+            cpu_fit: cpu_fit.clone(),
+            gpu_layers: 0,
+            n_layers: nl as u64,
+            output_on_gpu: false,
+            kv_per_token_bytes: kv_per_token,
+            fit: cpu_fit,
+            warnings,
+            moe_vram_pct: if expert_bytes > 0 { Some(0.0) } else { None },
+        };
+    }
+
+    let total_free: f64 = inp.devices.iter().map(|d| d.free_bytes.max(1) as f64).sum::<f64>().max(1.0);
+    let mut dev = vec![Usage::default(); ndev];
+    let mut mandatory = vec![0u64; ndev];
+    let mut headroom = vec![0u64; ndev];
+
+    for (i, d) in inp.devices.iter().enumerate() {
+        let share = d.free_bytes.max(1) as f64 / total_free;
+        dev[i].weights = (non_expert_bytes as f64 * share) as u64;
+        dev[i].kv = (kv_bytes as f64 * share) as u64;
+        dev[i].compute = (compute_total as f64 * share) as u64;
+        dev[i].overhead = inp.gpu_overhead_bytes;
+        dev[i].extra = (inp.extra_gpu_bytes as f64 * share) as u64;
+        mandatory[i] = dev[i].total();
+        let avail = d.free_bytes.saturating_sub(margin);
+        headroom[i] = avail.saturating_sub(mandatory[i]);
+    }
+
+    let total_headroom: u64 = headroom.iter().sum();
+    let mut cpu = Usage::default();
+    let moe_vram_pct = if expert_bytes > 0 {
+        let cached = expert_bytes.min(total_headroom);
+        if total_headroom > 0 && cached > 0 {
+            let mut remaining = cached;
+            for i in 0..ndev {
+                let add = if i + 1 == ndev {
+                    remaining.min(headroom[i])
+                } else {
+                    (((cached as f64) * (headroom[i] as f64 / total_headroom as f64)) as u64).min(headroom[i]).min(remaining)
+                };
+                dev[i].weights += add;
+                remaining = remaining.saturating_sub(add);
+            }
+        }
+        let overflow = expert_bytes.saturating_sub(cached);
+        cpu.weights = if inp.strata_arena {
+            file_size.max(non_expert_bytes + expert_bytes)
+        } else {
+            overflow
+        };
+        Some(((cached as f64 / expert_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    } else {
+        if inp.strata_arena {
+            cpu.weights = file_size.max(non_expert_bytes);
+        }
+        None
+    };
+
+    cpu.kv = inp.strata_cache_ram_bytes;
+    cpu.compute = (64.0 * MIB) as u64;
+
+    let mut any_mandatory_overflow = false;
+    let devices: Vec<DeviceEstimate> = inp
+        .devices
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let avail = d.free_bytes.saturating_sub(margin);
+            let mut f = if mandatory[i] > avail {
+                any_mandatory_overflow = true;
+                Fit::No
+            } else if mandatory[i] as f64 > avail as f64 * 0.9 {
+                Fit::Tight
+            } else {
+                Fit::Good
+            };
+            if f == Fit::Good && moe_vram_pct.is_some_and(|p| p < 25.0) {
+                f = Fit::Tight;
+            }
+            DeviceEstimate {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                usage: dev[i].clone(),
+                total: d.total_bytes,
+                free: d.free_bytes,
+                layers: if i == 0 { nl as u64 } else { 0 },
+                fit: f,
+            }
+        })
+        .collect();
+
+    if any_mandatory_overflow {
+        warnings.push("Не хватает VRAM для базовых весов и KV-кэша: уменьшите --ctx или квантуйте --kv (q8 / turbo4)".into());
+    }
+
+    let cpu_total = cpu.total();
+    let cpu_fit = if inp.ram_free_bytes == 0 { Fit::Good } else { fit_of(cpu_total, inp.ram_free_bytes, 0) };
+    let worst = devices
+        .iter()
+        .map(|d| d.fit.clone())
+        .chain(std::iter::once(cpu_fit.clone()))
+        .max_by_key(|f| match f {
+            Fit::Good => 0,
+            Fit::Tight => 1,
+            Fit::No => 2,
+        })
+        .unwrap_or(Fit::Good);
+
+    Estimate {
+        devices,
+        cpu,
+        cpu_total,
+        ram_free: inp.ram_free_bytes,
+        cpu_fit,
+        gpu_layers: nl as u64,
+        n_layers: nl as u64,
+        output_on_gpu: true,
+        kv_per_token_bytes: kv_per_token,
+        fit: worst,
+        warnings,
+        moe_vram_pct,
+    }
+}
+
+/// Max context (multiple of 256) that fits for RustingStrata.
+pub fn autofit_strata_ctx(info: &ModelInfo, t: &[TensorLite], size: u64, inp: &MemInput) -> u64 {
+    let max = info.ctx_max.unwrap_or(131072).max(512);
+    let check = |c: u64| {
+        let mut i = inp.clone();
+        i.n_ctx = c;
+        fits(&estimate_strata(info, t, size, &i))
+    };
+    if check(max) {
+        return max;
+    }
+    let (mut lo, mut hi) = (0u64, max / 256);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if check(mid * 256) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo * 256
+}
+
+/// Suggest quantized KV cache type ("q8" or "turbo4") for RustingStrata if f16 overflows or leaves <50% MoE experts in VRAM.
+pub fn autofit_strata_kv(info: &ModelInfo, t: &[TensorLite], size: u64, inp: &MemInput) -> Option<String> {
+    let cur = estimate_strata(info, t, size, inp);
+    let needs_help = cur.fit == Fit::No || cur.moe_vram_pct.is_some_and(|p| p < 50.0);
+    if !needs_help {
+        return None;
+    }
+    for cand in ["q8", "turbo4"] {
+        if inp.cache_k.eq_ignore_ascii_case(cand) && inp.cache_v.eq_ignore_ascii_case(cand) {
+            continue;
+        }
+        let mut i = inp.clone();
+        i.cache_k = cand.into();
+        i.cache_v = cand.into();
+        let e = estimate_strata(info, t, size, &i);
+        if e.fit != Fit::No && (e.moe_vram_pct.is_none() || e.moe_vram_pct.unwrap_or(0.0) >= 50.0 || cand == "turbo4") {
+            return Some(cand.into());
+        }
+    }
+    None
 }
 
 fn fits(e: &Estimate) -> bool {
@@ -572,5 +859,48 @@ mod tests {
         i.override_tensor = vec![(r"blk\.(0|1)\.ffn_.*_exps".into(), "CPU".into())];
         let e = estimate(&info, &t, 0, &i);
         assert_eq!(e.cpu.weights, (280 << 20) + 2 * (100 << 20));
+    }
+
+    #[test]
+    fn strata_moe_estimate_and_autofit() {
+        let (mut info, mut t) = llama8b();
+        info.n_expert = 64;
+        // 32 layers * 512 MiB = 16 GiB experts; non-experts ~5.15 GiB
+        for i in 0..32 {
+            t.push(TensorLite { n: format!("blk.{i}.ffn_up_exps.weight"), b: 512 << 20 });
+        }
+        let mut i = inp(16);
+        i.strata_gpu = true;
+        i.strata_vram_margin_bytes = Some(512 << 20);
+        i.strata_cache_ram_bytes = 4096 << 20;
+        let e = estimate_strata(&info, &t, 0, &i);
+        // Non-expert (~5.15G) + KV (1G) + compute (0.5G) + overhead (0.4G) = ~7.05G < 15.5G -> fits, partial MoE in VRAM
+        assert_ne!(e.fit, Fit::No);
+        let pct = e.moe_vram_pct.expect("moe_vram_pct should be Some");
+        assert!(pct > 30.0 && pct < 80.0, "unexpected moe_vram_pct={pct}");
+        assert!(e.cpu.weights > 0, "overflow experts should spill to CPU");
+        assert_eq!(e.cpu.kv, 4096 << 20);
+
+        // Overflow non-expert + KV when VRAM is too small
+        let mut tiny = i.clone();
+        tiny.devices[0].free_bytes = 6 << 30;
+        tiny.n_ctx = 32768;
+        let e_no = estimate_strata(&info, &t, 0, &tiny);
+        assert_eq!(e_no.fit, Fit::No);
+        assert!(!e_no.warnings.is_empty());
+
+        // Autofit ctx on 8 GiB VRAM
+        let mut med = i.clone();
+        med.devices[0].free_bytes = 8 << 30;
+        med.n_ctx = 65536;
+        let max_ctx = autofit_strata_ctx(&info, &t, 0, &med);
+        assert!(max_ctx >= 4096 && max_ctx < 65536, "max_ctx={max_ctx}");
+
+        // Autofit KV when f16 leaves <50% experts in VRAM
+        let mut low_moe = i.clone();
+        low_moe.devices[0].free_bytes = 12 << 30;
+        low_moe.n_ctx = 32768;
+        let kv = autofit_strata_kv(&info, &t, 0, &low_moe);
+        assert!(matches!(kv.as_deref(), Some("q8") | Some("turbo4")), "kv={kv:?}");
     }
 }

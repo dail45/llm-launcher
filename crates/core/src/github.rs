@@ -1,6 +1,6 @@
-//! Installing llama.cpp builds (official and forks) from GitHub Releases.
+//! Installing inference engine builds (llama.cpp, RustingStrata) from GitHub Releases.
 use crate::app::App;
-use crate::types::{now, Backend, BackendKind, GhSource};
+use crate::types::{now, Backend, BackendKind, EngineKind, GhSource};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ pub struct Asset {
     pub windows: bool,
     pub kind: BackendKind,
     pub is_cudart: bool,
+    pub is_standalone: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -26,13 +27,35 @@ pub struct Release {
 }
 
 pub fn default_sources() -> Vec<GhSource> {
-    vec![GhSource { id: "ggml-org".into(), repo: "ggml-org/llama.cpp".into(), name: "llama.cpp (official)".into(), asset_pattern: "win".into() }]
+    vec![
+        GhSource {
+            id: "ggml-org".into(),
+            repo: "ggml-org/llama.cpp".into(),
+            name: "llama.cpp (official)".into(),
+            asset_pattern: "win".into(),
+            engine: EngineKind::LlamaCpp,
+        },
+        GhSource {
+            id: "rustingstrata".into(),
+            repo: "RustingStudio/RustingStrata".into(),
+            name: "RustingStrata (official)".into(),
+            asset_pattern: if cfg!(windows) { "windows".into() } else { "linux".into() },
+            engine: EngineKind::RustingStrata,
+        },
+    ]
 }
 
 pub async fn releases(app: &App, repo: &str) -> Result<Vec<Release>> {
     if !repo.contains('/') || repo.contains("..") {
         bail!("репозиторий должен быть в формате owner/repo");
     }
+    let is_strata = repo.to_lowercase().contains("rustingstrata")
+        || app
+            .store
+            .list::<GhSource>("gh_sources")
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.repo.eq_ignore_ascii_case(repo) && s.engine == EngineKind::RustingStrata);
     let mut req = app.http.get(format!("https://api.github.com/repos/{repo}/releases?per_page=15")).header("Accept", "application/vnd.github+json");
     let tok = app.settings().github_token;
     if !tok.is_empty() {
@@ -53,18 +76,40 @@ pub async fn releases(app: &App, repo: &str) -> Result<Vec<Release>> {
                     a.iter()
                         .filter_map(|x| {
                             let name = x["name"].as_str()?.to_string();
-                            if !name.to_lowercase().ends_with(".zip") {
+                            let l = name.to_lowercase();
+                            let is_zip = l.ends_with(".zip");
+                            let is_ignored_meta = l.ends_with(".sha256")
+                                || l.ends_with(".sig")
+                                || l.ends_with(".txt")
+                                || l.ends_with(".json")
+                                || l.ends_with(".md")
+                                || l.ends_with(".asc");
+                            let is_strata_bin = !is_ignored_meta
+                                && (is_strata || (l.starts_with("rustingstrata") && (l.ends_with(".exe") || l.contains("-linux-"))));
+                            if !is_zip && !is_strata_bin {
                                 return None;
                             }
-                            let l = name.to_lowercase();
-                            Some(Asset {
-                                windows: l.contains("win"),
-                                kind: BackendKind::guess(&l),
-                                is_cudart: l.starts_with("cudart"),
-                                size: x["size"].as_u64().unwrap_or(0),
-                                url: x["browser_download_url"].as_str()?.to_string(),
-                                name,
-                            })
+                            if is_strata {
+                                Some(Asset {
+                                    windows: l.contains("win") || l.ends_with(".exe"),
+                                    kind: BackendKind::Other,
+                                    is_cudart: false,
+                                    is_standalone: !is_zip,
+                                    size: x["size"].as_u64().unwrap_or(0),
+                                    url: x["browser_download_url"].as_str()?.to_string(),
+                                    name,
+                                })
+                            } else {
+                                Some(Asset {
+                                    windows: l.contains("win") || l.ends_with(".exe"),
+                                    kind: BackendKind::guess(&l),
+                                    is_cudart: l.starts_with("cudart"),
+                                    is_standalone: !is_zip,
+                                    size: x["size"].as_u64().unwrap_or(0),
+                                    url: x["browser_download_url"].as_str()?.to_string(),
+                                    name,
+                                })
+                            }
                         })
                         .collect()
                 })
@@ -104,6 +149,7 @@ pub struct InstallReq {
     pub asset_url: String,
     pub extra_urls: Vec<String>,
     pub name: Option<String>,
+    pub engine: Option<EngineKind>,
 }
 
 /// Install as a background job. Returns job id.
@@ -115,24 +161,49 @@ pub fn install(app: Arc<App>, req: InstallReq) -> String {
     tokio::spawn(async move {
         let app = app2;
         let res: Result<Backend> = async {
+            let engine = req
+                .engine
+                .unwrap_or_else(|| EngineKind::guess(&format!("{} {}", req.repo, req.asset_name)));
             let base = PathBuf::from(app.settings().backends_dir);
-            let stem = req.asset_name.trim_end_matches(".zip");
+            let stem = req.asset_name.trim_end_matches(".zip").trim_end_matches(".exe");
             let dir = base.join(sanitize(&req.repo.replace('/', "_"))).join(format!("{}-{}", sanitize(&req.tag), sanitize(stem)));
             std::fs::create_dir_all(&dir)?;
-            let tmp = std::env::temp_dir().join(format!("lll-{}.zip", crate::types::new_id()));
-            let mut urls = vec![req.asset_url.clone()];
-            urls.extend(req.extra_urls.clone());
-            for (k, u) in urls.iter().enumerate() {
-                let total_n = urls.len();
-                let jobs = &app.jobs;
-                let _ = jobs;
-                download_with_job(&app, &jid, u, &tmp, k, total_n).await?;
-                let (t, d) = (tmp.clone(), dir.clone());
-                tokio::task::spawn_blocking(move || extract_zip(&t, &d)).await??;
-                let _ = std::fs::remove_file(&tmp);
+
+            if req.asset_name.to_lowercase().ends_with(".zip") {
+                let tmp = std::env::temp_dir().join(format!("lll-{}.zip", crate::types::new_id()));
+                let mut urls = vec![req.asset_url.clone()];
+                urls.extend(req.extra_urls.clone());
+                for (k, u) in urls.iter().enumerate() {
+                    let total_n = urls.len();
+                    download_with_job(&app, &jid, u, &tmp, k, total_n).await?;
+                    let (t, d) = (tmp.clone(), dir.clone());
+                    tokio::task::spawn_blocking(move || extract_zip(&t, &d)).await??;
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let bin_name = if req.asset_name.to_lowercase().ends_with(".exe") {
+                    "rustingstrata.exe"
+                } else {
+                    "rustingstrata"
+                };
+                let dest = dir.join(bin_name);
+                download_with_job(&app, &jid, &req.asset_url, &dest, 0, 1).await?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = std::fs::metadata(&dest)?.permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(&dest, perms)?;
+                }
             }
-            let mut b = crate::backends::new_backend(req.name.as_deref().unwrap_or(&format!("{} {}", req.repo.split('/').next_back().unwrap_or(""), req.tag)), &dir.to_string_lossy());
-            b.kind = BackendKind::guess(&req.asset_name);
+
+            let default_name = format!("{} {}", req.repo.split('/').next_back().unwrap_or(""), req.tag);
+            let mut b = crate::backends::new_backend_with_engine(req.name.as_deref().unwrap_or(&default_name), &dir.to_string_lossy(), engine);
+            b.kind = if engine == EngineKind::RustingStrata {
+                BackendKind::Other
+            } else {
+                BackendKind::guess(&req.asset_name)
+            };
             b.source_repo = Some(req.repo.clone());
             b.release_tag = Some(req.tag.clone());
             b.managed = true;

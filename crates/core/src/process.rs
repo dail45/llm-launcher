@@ -63,6 +63,14 @@ pub struct InstanceInfo {
     pub pinned: bool,
     pub ttl: u64,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub engine: crate::types::EngineKind,
+    #[serde(default)]
+    pub webui_enabled: bool,
+    #[serde(default)]
+    pub expert_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub mtp_accept_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,10 +125,18 @@ static HINTS: LazyLock<Vec<Hint>> = LazyLock::new(|| {
         h(r"vk::|vulkan.*error|ErrorInitializationFailed", "Ошибка Vulkan: обновите драйвер видеокарты."),
         h(r"hipErrorNoBinaryForGpu|rocBLAS error|amdhip64", "Проблема с ROCm/HIP: сборка не поддерживает эту видеокарту AMD или нет HIP runtime."),
         h(r"tensor .* has wrong (shape|type)|invalid ggml type|unsupported .*type", "Модель использует формат или тип тензоров, который эта сборка не поддерживает."),
+        h(r"nvrtc64|libnvrtc", "Не найдена библиотека CUDA NVRTC: установите CUDA Toolkit (12.x/13.x) или переключите --backend на vulkan."),
+        h(r"shaderFloat64|subgroup size", "Драйвер Vulkan не поддерживает требуемые функции Vulkan 1.3 для RustingStrata."),
+        h(r"the GPU device is lost", "Устройство GPU потеряно; перезапустите инстанс."),
+        h(r"unsupported architecture", "Архитектура модели не поддерживается RustingStrata; используйте сборку llama.cpp."),
     ]
 });
 static RE_OFFLOAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"offloaded (\d+)/(\d+) layers").unwrap());
 static RE_TPS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"eval time =.*?/\s*(\d+) tokens.*?([\d.]+) tokens per second").unwrap());
+static RE_STRATA_DONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"done:.*prompt=(\d+) tok \((\d+) cached\) -> (\d+) tok.*decode ([\d.]+) tok/s").unwrap());
+static RE_STRATA_EXPERT_HIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"experts ([\d.]+)% hit").unwrap());
+static RE_STRATA_MTP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"MTP drafts \d+/\d+ \(([\d.]+)%\)").unwrap());
+static RE_STRATA_RESIDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d[\d,]*)\s+of\s+(\d[\d,]*)\s+experts resident").unwrap());
 
 pub struct ProcessManager {
     instances: RwLock<HashMap<String, Arc<Instance>>>,
@@ -413,16 +429,41 @@ fn on_line(inst: &Instance, bus: &Bus, stream: &'static str, line: &str) {
             i.tokens_generated += c[1].parse::<u64>().unwrap_or(0);
         }
     }
+    if let Some(c) = RE_STRATA_DONE.captures(line) {
+        let mut i = inst.info.write();
+        i.tokens_generated += c[3].parse::<u64>().unwrap_or(0);
+        i.last_tps = c[4].parse().ok();
+    }
+    if let Some(c) = RE_STRATA_EXPERT_HIT.captures(line) {
+        inst.info.write().expert_hit_pct = c[1].parse().ok();
+    }
+    if let Some(c) = RE_STRATA_MTP.captures(line) {
+        inst.info.write().mtp_accept_pct = c[1].parse().ok();
+    }
+    if let Some(c) = RE_STRATA_RESIDENT.captures(line) {
+        inst.info.write().offloaded = Some(format!("{}/{} experts", &c[1], &c[2]));
+    }
     let state = *inst.state_tx.borrow();
     if state == InstState::Loading || state == InstState::Starting {
         let low = line.to_lowercase();
-        if low.contains("load_tensors") || low.contains("llama_model_load") || low.contains("loading model") || low.contains("llama_context") || low.contains("warming up") {
+        if low.contains("load_tensors")
+            || low.contains("llama_model_load")
+            || low.contains("loading model")
+            || low.contains("llama_context")
+            || low.contains("warming up")
+            || low.contains("warm-up:")
+            || low.contains("compiling")
+            || low.contains("nvrtc")
+            || low.contains("vulkan:")
+            || low.contains("cuda device")
+            || low.contains("settings:")
+        {
             let note: String = line.chars().take(160).collect();
             inst.info.write().load_note = Some(note);
         }
     }
     let low = line.to_lowercase();
-    if low.contains("error") || low.contains("failed") || low.contains("out of memory") || low.contains("unknown") || low.contains("exception") {
+    if low.contains("error") || low.contains("failed") || low.contains("out of memory") || low.contains("unknown") || low.contains("exception") || low.contains("unsupported") || low.contains("device is lost") || low.contains("nvrtc") || low.contains("shaderfloat64") || low.contains("subgroup size") {
         for h in HINTS.iter() {
             if h.re.is_match(line) {
                 let mut i = inst.info.write();

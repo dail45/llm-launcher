@@ -140,6 +140,9 @@ pub fn start(app: Arc<App>, req: PplReq) -> Result<String> {
         bail!("выберите хотя бы одну модель");
     }
     let backend = app.backend(&req.backend_id)?;
+    if backend.engine == crate::types::EngineKind::RustingStrata {
+        bail!("llama-perplexity не поддерживается для RustingStrata (поддержка rustingstrata perplexity запланирована)");
+    }
     let bin = perplexity_bin(&backend).context("в этой сборке нет llama-perplexity (он входит в стандартные релизы llama.cpp)")?;
     let mut order: Vec<String> = vec![];
     if let Some(b) = &req.base_model_id {

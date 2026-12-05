@@ -111,7 +111,8 @@ impl App {
 
     pub async fn rescan_backend(&self, id: &str) -> Result<Backend> {
         let b = self.backend(id)?;
-        match backends::scan(b.clone()).await {
+        let gpus = self.snapshot.read().gpus.clone();
+        match backends::scan(b.clone(), &gpus).await {
             Ok((nb, schema)) => {
                 if let Some(h) = &nb.bin_hash {
                     self.schemas.write().insert(h.clone(), Arc::new(schema));
@@ -189,7 +190,7 @@ impl App {
                 }
             }
         }
-        let mut inp = args::mem_input_from_preset(p, schema.as_deref(), devices);
+        let mut inp = args::mem_input_from_preset(p, backend.engine, schema.as_deref(), devices);
         self.fill_mem_defaults(&mut inp, &backend);
         let mut extra = 0;
         for mid in [p.effective_mmproj_id(&model), p.draft_model_id.as_deref()].into_iter().flatten() {
@@ -198,7 +199,11 @@ impl App {
             }
         }
         inp.extra_gpu_bytes = extra;
-        Ok(memory::estimate(&model.info, &model.tensors, model.size, &inp))
+        let est = match backend.engine {
+            EngineKind::LlamaCpp => memory::estimate(&model.info, &model.tensors, model.size, &inp),
+            EngineKind::RustingStrata => memory::estimate_strata(&model.info, &model.tensors, model.size, &inp),
+        };
+        Ok(est)
     }
 
     pub fn fill_mem_defaults(&self, inp: &mut memory::MemInput, backend: &Backend) {
@@ -318,6 +323,9 @@ impl App {
         let port = self.pm.free_port(s.internal_port_start, s.internal_port_end)?;
         let spec = self.launch_spec(&p, port)?;
         warnings.extend(spec.warnings.clone());
+        let webui_enabled = backend.engine == EngineKind::RustingStrata
+            && !matches!(p.args.get("--no-webui"), Some(serde_json::Value::Bool(true)))
+            && !p.extra_args.contains("--no-webui");
         let info = InstanceInfo {
             id: p.id.clone(),
             preset_id: p.id.clone(),
@@ -330,6 +338,8 @@ impl App {
             devices: devs,
             pinned: p.pinned,
             ttl: p.ttl.unwrap_or(s.default_ttl),
+            engine: backend.engine,
+            webui_enabled,
             ..Default::default()
         };
         let inst = self.pm.start(&spec, info).await?;

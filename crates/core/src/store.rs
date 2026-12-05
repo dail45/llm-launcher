@@ -4,6 +4,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,9 +45,25 @@ impl Store {
                 user_id TEXT NOT NULL DEFAULT '', user TEXT NOT NULL DEFAULT '',
                 ip TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', status INTEGER NOT NULL DEFAULT 0,
                 prompt INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, completion INTEGER NOT NULL DEFAULT 0,
-                ms INTEGER NOT NULL DEFAULT 0, tps REAL);
+                ms INTEGER NOT NULL DEFAULT 0, tps REAL,
+                ttft_ms INTEGER NOT NULL DEFAULT 0, pp_tps REAL NOT NULL DEFAULT 0,
+                engine TEXT NOT NULL DEFAULT 'llama.cpp');
              CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);",
         )?;
+        let cols: HashSet<String> = {
+            let mut st = conn.prepare("PRAGMA table_info(usage)")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<HashSet<_>>>()?
+        };
+        for (col, ddl) in [
+            ("ttft_ms", "ALTER TABLE usage ADD COLUMN ttft_ms INTEGER NOT NULL DEFAULT 0"),
+            ("pp_tps", "ALTER TABLE usage ADD COLUMN pp_tps REAL NOT NULL DEFAULT 0"),
+            ("engine", "ALTER TABLE usage ADD COLUMN engine TEXT NOT NULL DEFAULT 'llama.cpp'"),
+        ] {
+            if !cols.contains(col) {
+                conn.execute(ddl, [])?;
+            }
+        }
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -136,11 +153,12 @@ impl Store {
 
     // ---------------- token usage analytics
     pub fn usage_insert(&self, u: &UsageRow, retention_days: u32) -> Result<()> {
+        let engine = if u.engine.is_empty() { "llama.cpp" } else { u.engine.as_str() };
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO usage(ts,preset_id,preset,model,alias,user_id,user,ip,path,status,prompt,cached,completion,ms,tps)
-             VALUES(strftime('%s','now'),?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![u.preset_id, u.preset, u.model, u.alias, u.user_id, u.user, u.ip, u.path, u.status, u.prompt, u.cached, u.completion, u.ms, u.tps],
+            "INSERT INTO usage(ts,preset_id,preset,model,alias,user_id,user,ip,path,status,prompt,cached,completion,ms,tps,ttft_ms,pp_tps,engine)
+             VALUES(strftime('%s','now'),?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![u.preset_id, u.preset, u.model, u.alias, u.user_id, u.user, u.ip, u.path, u.status, u.prompt, u.cached, u.completion, u.ms, u.tps, u.ttft_ms, u.pp_tps, engine],
         )?;
         if retention_days > 0 && conn.last_insert_rowid() % 200 == 0 {
             conn.execute("DELETE FROM usage WHERE ts < strftime('%s','now') - ?1", params![retention_days as i64 * 86400])?;
@@ -153,12 +171,13 @@ impl Store {
     }
 
     /// Aggregate usage in [from, to): totals, per-group rows and a time series per group.
-    /// `group`: model | preset | alias | user. `bucket`: seconds (3600/86400…), `tz`: offset seconds east of UTC.
+    /// `group`: model | preset | alias | engine | user. `bucket`: seconds (3600/86400…), `tz`: offset seconds east of UTC.
     pub fn usage_query(&self, q: &UsageQuery) -> Result<serde_json::Value> {
         use serde_json::json;
         let (key, label) = match q.group.as_str() {
             "preset" => ("preset_id", "MAX(preset)"),
             "alias" => ("alias", "alias"),
+            "engine" => ("engine", "engine"),
             "user" => ("user_id", "MAX(user)"),
             _ => ("model", "model"),
         };
@@ -175,12 +194,14 @@ impl Store {
             }
             a
         };
-        let agg = "COUNT(*), COALESCE(SUM(prompt),0), COALESCE(SUM(cached),0), COALESCE(SUM(completion),0), COALESCE(SUM(status >= 400),0), COALESCE(SUM(ms),0), AVG(tps)";
+        let agg = "COUNT(*), COALESCE(SUM(prompt),0), COALESCE(SUM(cached),0), COALESCE(SUM(completion),0), COALESCE(SUM(status >= 400),0), COALESCE(SUM(ms),0), AVG(CASE WHEN tps > 0 THEN tps END), AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END), AVG(CASE WHEN pp_tps > 0 THEN pp_tps END)";
         let row_json = |r: &rusqlite::Row, o: usize| -> rusqlite::Result<serde_json::Value> {
             Ok(json!({
                 "requests": r.get::<_, i64>(o)?, "prompt": r.get::<_, i64>(o + 1)?, "cached": r.get::<_, i64>(o + 2)?,
                 "completion": r.get::<_, i64>(o + 3)?, "errors": r.get::<_, i64>(o + 4)?, "ms": r.get::<_, i64>(o + 5)?,
                 "avg_tps": r.get::<_, Option<f64>>(o + 6)?,
+                "avg_ttft_ms": r.get::<_, Option<f64>>(o + 7)?,
+                "avg_pp_tps": r.get::<_, Option<f64>>(o + 8)?,
             }))
         };
         let totals = conn.query_row(&format!("SELECT {agg} FROM usage WHERE {where_}"), rusqlite::params_from_iter(args.iter()), |r| row_json(r, 0))?;
@@ -201,7 +222,10 @@ impl Store {
         let mut series = vec![];
         {
             let sql = format!(
-                "SELECT ((ts + ?{n}) / {bucket}) * {bucket} - ?{n} AS b, {key}, COUNT(*), SUM(prompt), SUM(cached), SUM(completion)
+                "SELECT ((ts + ?{n}) / {bucket}) * {bucket} - ?{n} AS b, {key}, COUNT(*), SUM(prompt), SUM(cached), SUM(completion),
+                        COALESCE(SUM(status >= 400), 0), COALESCE(SUM(ms), 0),
+                        AVG(CASE WHEN tps > 0 THEN tps END), AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),
+                        SUM(CASE WHEN tps > 0 THEN 1 ELSE 0 END), SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END)
                  FROM usage WHERE {where_} GROUP BY b, {key} ORDER BY b",
                 n = args.len() + 1
             );
@@ -209,8 +233,13 @@ impl Store {
             a2.push(q.tz.into());
             let mut st = conn.prepare(&sql)?;
             let rows = st.query_map(rusqlite::params_from_iter(a2.iter()), |r| {
-                Ok(json!({"t": r.get::<_, i64>(0)?, "key": r.get::<_, String>(1)?, "requests": r.get::<_, i64>(2)?,
-                    "prompt": r.get::<_, i64>(3)?, "cached": r.get::<_, i64>(4)?, "completion": r.get::<_, i64>(5)?}))
+                Ok(json!({
+                    "t": r.get::<_, i64>(0)?, "key": r.get::<_, String>(1)?, "requests": r.get::<_, i64>(2)?,
+                    "prompt": r.get::<_, i64>(3)?, "cached": r.get::<_, i64>(4)?, "completion": r.get::<_, i64>(5)?,
+                    "errors": r.get::<_, i64>(6)?, "ms": r.get::<_, i64>(7)?,
+                    "avg_tps": r.get::<_, Option<f64>>(8)?, "avg_ttft_ms": r.get::<_, Option<f64>>(9)?,
+                    "tps_cnt": r.get::<_, i64>(10)?, "ttft_cnt": r.get::<_, i64>(11)?,
+                }))
             })?;
             for r in rows {
                 series.push(r?);
@@ -222,12 +251,13 @@ impl Store {
     /// Raw rows for CSV export.
     pub fn usage_rows(&self, from: i64, to: i64) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock();
-        let mut st = conn.prepare("SELECT ts,preset,model,alias,user,ip,path,status,prompt,cached,completion,ms,tps FROM usage WHERE ts >= ?1 AND ts < ?2 ORDER BY id")?;
+        let mut st = conn.prepare("SELECT ts,preset,model,alias,user,ip,path,status,prompt,cached,completion,ms,tps,ttft_ms,pp_tps,engine FROM usage WHERE ts >= ?1 AND ts < ?2 ORDER BY id")?;
         let rows = st.query_map(params![from, to], |r| {
             Ok(serde_json::json!({"ts": r.get::<_, i64>(0)?, "preset": r.get::<_, String>(1)?, "model": r.get::<_, String>(2)?,
                 "alias": r.get::<_, String>(3)?, "user": r.get::<_, String>(4)?, "ip": r.get::<_, String>(5)?, "path": r.get::<_, String>(6)?,
                 "status": r.get::<_, i64>(7)?, "prompt": r.get::<_, i64>(8)?, "cached": r.get::<_, i64>(9)?, "completion": r.get::<_, i64>(10)?,
-                "ms": r.get::<_, i64>(11)?, "tps": r.get::<_, Option<f64>>(12)?}))
+                "ms": r.get::<_, i64>(11)?, "tps": r.get::<_, Option<f64>>(12)?,
+                "ttft_ms": r.get::<_, i64>(13)?, "pp_tps": r.get::<_, f64>(14)?, "engine": r.get::<_, String>(15)?}))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -257,6 +287,9 @@ pub struct UsageRow {
     pub completion: i64,
     pub ms: i64,
     pub tps: Option<f64>,
+    pub ttft_ms: i64,
+    pub pp_tps: f64,
+    pub engine: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -315,5 +348,122 @@ mod tests {
         f.filter = Some("k2".into());
         assert_eq!(s.usage_query(&f).unwrap()["totals"]["requests"], 1);
         assert_eq!(s.usage_rows(0, i64::MAX / 2).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn usage_migration_legacy_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                preset_id TEXT NOT NULL DEFAULT '', preset TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '', alias TEXT NOT NULL DEFAULT '',
+                user_id TEXT NOT NULL DEFAULT '', user TEXT NOT NULL DEFAULT '',
+                ip TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', status INTEGER NOT NULL DEFAULT 0,
+                prompt INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, completion INTEGER NOT NULL DEFAULT 0,
+                ms INTEGER NOT NULL DEFAULT 0, tps REAL);
+             INSERT INTO usage(ts, model, status, prompt, cached, completion, ms, tps)
+             VALUES(strftime('%s','now'), 'legacy.gguf', 200, 50, 10, 20, 500, 30.0);",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        {
+            let c = s.conn.lock();
+            let mut st = c.prepare("PRAGMA table_info(usage)").unwrap();
+            let cols: HashSet<String> = st.query_map([], |r| r.get::<_, String>(1)).unwrap().map(|r| r.unwrap()).collect();
+            assert!(cols.contains("ttft_ms"));
+            assert!(cols.contains("pp_tps"));
+            assert!(cols.contains("engine"));
+        }
+        let rows = s.usage_rows(0, i64::MAX / 2).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["ttft_ms"], 0);
+        assert_eq!(rows[0]["pp_tps"], 0.0);
+        assert_eq!(rows[0]["engine"], "llama.cpp");
+
+        s.usage_insert(
+            &UsageRow {
+                model: "new.gguf".into(),
+                status: 200,
+                prompt: 100,
+                cached: 20,
+                completion: 40,
+                ms: 1000,
+                tps: Some(50.0),
+                ttft_ms: 240,
+                pp_tps: 850.5,
+                engine: "llama.cpp".into(),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        let q = UsageQuery { from: 0, to: i64::MAX / 2, group: "model".into(), bucket: 3600, tz: 0, filter: None };
+        let r = s.usage_query(&q).unwrap();
+        assert_eq!(r["totals"]["avg_ttft_ms"], 240.0);
+        assert_eq!(r["totals"]["avg_pp_tps"], 850.5);
+    }
+
+    #[test]
+    fn usage_group_by_engine_and_series_metrics() {
+        let s = Store::memory().unwrap();
+        s.usage_insert(
+            &UsageRow {
+                model: "qwen.gguf".into(),
+                status: 200,
+                prompt: 200,
+                cached: 100,
+                completion: 50,
+                ms: 1200,
+                tps: Some(40.0),
+                ttft_ms: 180,
+                pp_tps: 900.0,
+                engine: "llama.cpp".into(),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        s.usage_insert(
+            &UsageRow {
+                model: "strata.gguf".into(),
+                status: 500,
+                prompt: 40,
+                cached: 0,
+                completion: 0,
+                ms: 300,
+                tps: None,
+                ttft_ms: 0,
+                pp_tps: 0.0,
+                engine: "RustingStrata".into(),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        let q = UsageQuery { from: 0, to: i64::MAX / 2, group: "engine".into(), bucket: 3600, tz: 0, filter: None };
+        let r = s.usage_query(&q).unwrap();
+        assert_eq!(r["totals"]["requests"], 2);
+        assert_eq!(r["totals"]["errors"], 1);
+        assert_eq!(r["totals"]["avg_ttft_ms"], 180.0);
+        assert_eq!(r["totals"]["avg_pp_tps"], 900.0);
+        let groups = r["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["key"], "llama.cpp");
+        assert_eq!(groups[1]["key"], "RustingStrata");
+        assert_eq!(groups[1]["errors"], 1);
+        let series = r["series"].as_array().unwrap();
+        assert_eq!(series.len(), 2);
+        let llama_pt = series.iter().find(|x| x["key"] == "llama.cpp").unwrap();
+        assert_eq!(llama_pt["errors"], 0);
+        assert_eq!(llama_pt["ms"], 1200);
+        assert_eq!(llama_pt["avg_tps"], 40.0);
+        assert_eq!(llama_pt["avg_ttft_ms"], 180.0);
+        assert_eq!(llama_pt["tps_cnt"], 1);
+        assert_eq!(llama_pt["ttft_cnt"], 1);
+        let strata_pt = series.iter().find(|x| x["key"] == "RustingStrata").unwrap();
+        assert_eq!(strata_pt["errors"], 1);
+        assert_eq!(strata_pt["tps_cnt"], 0);
+        assert_eq!(strata_pt["ttft_cnt"], 0);
     }
 }

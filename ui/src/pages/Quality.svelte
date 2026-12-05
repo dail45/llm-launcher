@@ -5,6 +5,8 @@
   import { t } from '../lib/i18n.svelte'
   import { bytes, date } from '../lib/fmt'
   import { confirmDlg } from '../lib/dialog.svelte'
+  import Icon from '../components/Icon.svelte'
+  import EmptyState from '../components/EmptyState.svelte'
 
   let runs = $state<any[]>([])
   let models = $state<any[]>([])
@@ -64,8 +66,14 @@
     } catch (e) { app.err(e) }
   }
   async function delGroup(id: string) {
-    if (!(await confirmDlg(t('Удалить результаты сравнения?')))) return
+    if (!(await confirmDlg(t('Удалить результаты сравнения?'), '', { danger: true }))) return
     try { await api.del('/api/perplexity/' + id); load() } catch (e) { app.err(e) }
+  }
+  function jobStatusLabel(st: string) {
+    if (st === 'running') return t('Выполняется')
+    if (st === 'done') return t('Готово')
+    if (st === 'failed') return t('Ошибка')
+    return st
   }
   function verdict(kld: number | null) {
     if (kld == null) return ['', '']
@@ -101,8 +109,11 @@
       <div class="mlist">
         {#each shownModels as m (m.id)}
           <label class="chk small mrow"><input type="checkbox" checked={sel.includes(m.id) || base === m.id} disabled={base === m.id} onchange={() => toggle(m.id)} />
-            <span class="ell" style="flex:1" title={m.file_name}>{m.file_name}</span><span class="dim">{bytes(m.size)}</span>
-            <button class="ghost sm" class:on={base === m.id} title={t('Сделать эталоном для KLD')} onclick={(e) => { e.preventDefault(); base = base === m.id ? '' : m.id; if (base && !sel.includes(base)) sel = [...sel, base] }}>{base === m.id ? '★ ' + t('эталон') : '☆'}</button></label>
+            <span class="ell" style="flex:1" title={m.file_name}>{m.file_name}</span><span class="dim tabular">{bytes(m.size)}</span>
+            <button class="ghost sm" class:on={base === m.id} title={t('Сделать эталоном для KLD')} onclick={(e) => { e.preventDefault(); base = base === m.id ? '' : m.id; if (base && !sel.includes(base)) sel = [...sel, base] }}>
+              <Icon name={base === m.id ? 'star-fill' : 'star'} size={13} />
+              {#if base === m.id} {t('эталон')}{/if}
+            </button></label>
         {/each}
         {#if !models.length}<div class="dim small">{t('Нет моделей')}</div>{/if}
       </div>
@@ -118,14 +129,14 @@
         <label class="field" style="flex:1"><span>{t('Кусков текста')}</span><input type="number" bind:value={chunks} /><span class="hint">0 — {t('весь текст')}</span></label>
         <label class="field" style="flex:1"><span>-ngl</span><input type="number" bind:value={ngl} /></label>
       </div>
-      {#if base}<div class="small {kldBytes > 20e9 ? 'bad' : 'dim'}">{t('Временный файл вероятностей эталона')}: ≈ {bytes(kldBytes)}</div>{/if}
-      <div class="row"><span class="sp"></span><button class="primary" disabled={running || !backend || sel.length + (base && !sel.includes(base) ? 1 : 0) < 1 || (dataset === 'custom' && !customPath)} onclick={run}>▶ {t('Сравнить')}</button></div>
+      {#if base}<div class="small tabular {kldBytes > 20e9 ? 'bad' : 'dim'}">{t('Временный файл вероятностей эталона')}: ≈ {bytes(kldBytes)}</div>{/if}
+      <div class="row"><span class="sp"></span><button class="primary" disabled={running || !backend || sel.length + (base && !sel.includes(base) ? 1 : 0) < 1 || (dataset === 'custom' && !customPath)} onclick={run}><Icon name="play" size={14} /> {t('Сравнить')}</button></div>
     </div>
   </div>
   {#each jobs as j (j.id)}
     <div class="row small" style="margin-top:8px">
       {#if j.status === 'running'}<span class="spin"></span>{/if}<b>{j.title}</b><span class="muted">{j.message}</span>
-      <span class="sp"></span><span class="badge {j.status === 'failed' ? 'bad' : j.status === 'done' ? 'ok' : 'info'}">{j.status}</span>
+      <span class="sp"></span><span class="badge {j.status === 'failed' ? 'bad' : j.status === 'done' ? 'ok' : 'info'}">{jobStatusLabel(j.status)}</span>
     </div>
     {#if j.progress != null && j.status === 'running'}<div class="bar"><div style="width:{j.progress * 100}%;background:var(--acc)"></div></div>{/if}
   {/each}
@@ -137,37 +148,45 @@
   {@const maxKld = Math.max(0.001, ...g.rs.map((r) => r.kld || 0))}
   <div class="card" style="margin-bottom:12px;padding:0">
     <div class="row" style="padding:10px 14px">
-      <b>{date(g.at)}</b><span class="dim small">{g.rs[0].dataset} · ctx {g.rs[0].ctx} · {g.rs[0].chunks || t('весь текст')} {t('кусков')}</span>
-      <span class="sp"></span><button class="ghost sm" onclick={() => delGroup(g.id)}>✕</button>
+      <b class="tabular">{date(g.at)}</b><span class="dim small">{g.rs[0].dataset} · ctx {g.rs[0].ctx} · {g.rs[0].chunks || t('весь текст')} {t('кусков')}</span>
+      <span class="sp"></span><button class="ghost sm danger icon" title={t('Удалить')} aria-label={t('Удалить')} onclick={() => delGroup(g.id)}><Icon name="trash" size={14} /></button>
     </div>
-    <table>
-      <thead><tr><th>{t('Модель')}</th><th>{t('Размер')}</th><th>PPL</th><th>ΔPPL</th>{#if hasKld}<th style="width:22%">KLD</th><th>KLD 99%</th><th>Same top</th>{/if}<th>{t('Время')}</th></tr></thead>
-      <tbody>
-        {#each g.rs as r (r.id)}
-          {@const v = verdict(r.kld)}
-          <tr>
-            <td class="small"><div class="ell" style="max-width:320px" title={r.model}>{r.model}</div>
-              <div class="row tiny">{#if r.quant}<span class="badge acc">{r.quant}</span>{/if}{#if r.is_base}<span class="badge">★ {t('эталон')}</span>{/if}</div></td>
-            <td class="small">{bytes(r.size)}</td>
-            {#if r.error}
-              <td colspan={hasKld ? 5 : 2} class="small" style="color:var(--bad)">{r.error}</td>
-            {:else}
-              <td class="small"><b>{f(r.ppl, 4)}</b> <span class="dim">± {f(r.ppl_err, 3)}</span></td>
-              <td class="small">{r.ppl && basePpl && !r.is_base ? '+' + (((r.ppl - basePpl) / basePpl) * 100).toFixed(2) + '%' : '—'}</td>
-              {#if hasKld}
-                <td>{#if r.kld != null}<div class="row small nw"><b>{f(r.kld, 4)}</b><span class="badge {v[0]}">{v[1]}</span></div><div class="bar thin"><div style="width:{(r.kld / maxKld) * 100}%;background:var(--{v[0] || 'info'})"></div></div>{:else}<span class="dim small">{r.is_base ? '0' : '—'}</span>{/if}</td>
-                <td class="small">{f(r.kld_p99, 3)}</td>
-                <td class="small">{r.same_top != null ? r.same_top.toFixed(1) + '%' : r.is_base ? '100%' : '—'}</td>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>{t('Модель')}</th><th>{t('Размер')}</th><th>PPL</th><th>ΔPPL</th>{#if hasKld}<th style="width:22%">KLD</th><th>KLD 99%</th><th>Same top</th>{/if}<th>{t('Время')}</th></tr></thead>
+        <tbody>
+          {#each g.rs as r (r.id)}
+            {@const v = verdict(r.kld)}
+            <tr>
+              <td class="small"><div class="ell" style="max-width:320px" title={r.model}>{r.model}</div>
+                <div class="row tiny">{#if r.quant}<span class="badge acc">{r.quant}</span>{/if}{#if r.is_base}<span class="badge"><Icon name="star-fill" size={11} /> {t('эталон')}</span>{/if}</div></td>
+              <td class="small tabular">{bytes(r.size)}</td>
+              {#if r.error}
+                <td colspan={hasKld ? 5 : 2} class="small bad">{r.error}</td>
+              {:else}
+                <td class="small tabular"><b>{f(r.ppl, 4)}</b> <span class="dim">± {f(r.ppl_err, 3)}</span></td>
+                <td class="small tabular">{r.ppl && basePpl && !r.is_base ? '+' + (((r.ppl - basePpl) / basePpl) * 100).toFixed(2) + '%' : '—'}</td>
+                {#if hasKld}
+                  <td class="tabular">{#if r.kld != null}<div class="row small nw"><b>{f(r.kld, 4)}</b><span class="badge {v[0]}">{v[1]}</span></div><div class="bar thin"><div style="width:{(r.kld / maxKld) * 100}%;background:var(--{v[0] || 'info'})"></div></div>{:else}<span class="dim small">{r.is_base ? '0' : '—'}</span>{/if}</td>
+                  <td class="small tabular">{f(r.kld_p99, 3)}</td>
+                  <td class="small tabular">{r.same_top != null ? r.same_top.toFixed(1) + '%' : r.is_base ? '100%' : '—'}</td>
+                {/if}
               {/if}
-            {/if}
-            <td class="small dim">{Math.round(r.secs)} {t('с')}</td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+              <td class="small dim tabular">{Math.round(r.secs)} {t('с')}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   </div>
 {/each}
-{#if !groups.length}<div class="empty">{t('Сравнений пока нет')}</div>{/if}
+{#if !groups.length}
+  <EmptyState
+    icon="target"
+    title={t('Сравнений пока нет')}
+    description={t('Выберите кванты одной модели и эталон выше, чтобы измерить Perplexity и KL-divergence.')}
+  />
+{/if}
 
 <style>
   .help p { margin: 6px 0; }

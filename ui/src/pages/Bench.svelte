@@ -1,9 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { api, q } from '../lib/api'
+  import { api } from '../lib/api'
   import { app } from '../lib/state.svelte'
   import { t } from '../lib/i18n.svelte'
   import { date } from '../lib/fmt'
+  import { confirmDlg } from '../lib/dialog.svelte'
+  import Icon from '../components/Icon.svelte'
+  import EmptyState from '../components/EmptyState.svelte'
   import Quality from './Quality.svelte'
 
   let tab = $state(location.hash.includes('quality') ? 'quality' : 'speed')
@@ -63,16 +66,25 @@
     } catch (e) { app.err(e) }
   }
   async function del(r: any) {
+    if (!(await confirmDlg(t('Удалить результат?'), mname(r.model_id), { danger: true }))) return
     try { await api.del('/api/bench/' + r.id); runs = runs.filter((x) => x.id !== r.id) } catch (e) { app.err(e) }
   }
   const fmtP = (p: any) => Object.entries(p || {}).map(([k, v]) => `${k} ${v}`).join(' ')
+  function jobStatusLabel(st: string) {
+    if (st === 'running') return t('Выполняется')
+    if (st === 'done') return t('Готово')
+    if (st === 'failed') return t('Ошибка')
+    return st
+  }
 </script>
 
-<h1>{t('Бенчмарки')}</h1>
+<div class="page-hd">
+  <h1>{t('Бенчмарки')}</h1>
+</div>
 
 <div class="tabs">
-  <button class:on={tab === 'speed'} onclick={() => (tab = 'speed')}>⏱ {t('Скорость')}</button>
-  <button class:on={tab === 'quality'} onclick={() => (tab = 'quality')}>🎯 {t('Качество квантов')}</button>
+  <button class:on={tab === 'speed'} onclick={() => (tab = 'speed')}><Icon name="clock" size={14} /> {t('Скорость')}</button>
+  <button class:on={tab === 'quality'} onclick={() => (tab = 'quality')}><Icon name="target" size={14} /> {t('Качество квантов')}</button>
 </div>
 
 {#if tab === 'quality'}
@@ -93,12 +105,12 @@
     <label class="row small">tg <input type="number" bind:value={tg} style="width:80px" /></label>
     <label class="row small">{t('повторов')} <input type="number" bind:value={reps} style="width:60px" /></label>
     <span class="sp"></span>
-    <button class="primary" disabled={!modelId || !bsel.length || jobs.some((j) => j.status === 'running')} onclick={run}>▶ {t('Запустить')}</button>
+    <button class="primary" disabled={!modelId || !bsel.length || jobs.some((j) => j.status === 'running')} onclick={run}><Icon name="play" size={14} /> {t('Запустить')}</button>
   </div>
   {#each jobs as j (j.id)}
     <div class="row small" style="margin-top:8px">
       {#if j.status === 'running'}<span class="spin"></span>{/if}<b>{j.title}</b><span class="muted">{j.message}</span>
-      <span class="sp"></span><span class="badge {j.status === 'failed' ? 'bad' : j.status === 'done' ? 'ok' : 'info'}">{j.status}</span>
+      <span class="sp"></span><span class="badge {j.status === 'failed' ? 'bad' : j.status === 'done' ? 'ok' : 'info'}">{jobStatusLabel(j.status)}</span>
     </div>
     {#if j.progress != null && j.status === 'running'}<div class="bar"><div style="width:{j.progress * 100}%;background:var(--acc)"></div></div>{/if}
   {/each}
@@ -109,27 +121,36 @@
   <h2 style="margin:0">{t('Результаты')}</h2><span class="sp"></span>
   <select bind:value={fModel}><option value="">{t('все модели')}</option>{#each [...new Set(runs.map((r) => r.model_id))] as id}<option value={id}>{mname(id)}</option>{/each}</select>
 </div>
-<div class="card scroll" style="padding:0">
-  <table>
-    <thead><tr><th>{t('Дата')}</th><th>{t('Модель')}</th><th>{t('Сборка')}</th><th>{t('Параметры')}</th><th>pp t/s</th><th>tg t/s</th><th></th></tr></thead>
-    <tbody>
-      {#each shown as r (r.id)}
-        <tr>
-          <td class="small">{date(r.created_at)}</td>
-          <td class="small ell" style="max-width:240px">{mname(r.model_id)}</td>
-          <td class="small">{bname(r.backend_id)}</td>
-          <td class="small mono">{fmtP(r.params)}</td>
-          {#if r.error}
-            <td colspan="2" class="small bad">{r.error}</td>
-          {:else}
-            <td style="width:16%"><div class="small">{r.pp_ts?.toFixed(1) ?? '—'}</div><div class="bar"><div style="width:{((r.pp_ts || 0) / maxPp) * 100}%;background:var(--info)"></div></div></td>
-            <td style="width:16%"><div class="small"><b>{r.tg_ts?.toFixed(1) ?? '—'}</b></div><div class="bar"><div style="width:{((r.tg_ts || 0) / maxTg) * 100}%;background:var(--ok)"></div></div></td>
-          {/if}
-          <td><button class="sm ghost" onclick={() => del(r)}>✕</button></td>
-        </tr>
-      {/each}
-    </tbody>
-  </table>
-  {#if !shown.length}<div class="empty">{t('Результатов нет')}</div>{/if}
-</div>
+{#if !shown.length}
+  <EmptyState
+    icon="bench"
+    title={t('Результатов нет')}
+    description={t('Выберите модель и сборку выше, чтобы запустить замер скорости llama-bench.')}
+  />
+{:else}
+  <div class="card" style="padding:0">
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>{t('Дата')}</th><th>{t('Модель')}</th><th>{t('Сборка')}</th><th>{t('Параметры')}</th><th>pp t/s</th><th>tg t/s</th><th></th></tr></thead>
+        <tbody>
+          {#each shown as r (r.id)}
+            <tr>
+              <td class="small tabular">{date(r.created_at)}</td>
+              <td class="small ell" style="max-width:240px">{mname(r.model_id)}</td>
+              <td class="small">{bname(r.backend_id)}</td>
+              <td class="small mono">{fmtP(r.params)}</td>
+              {#if r.error}
+                <td colspan="2" class="small bad">{r.error}</td>
+              {:else}
+                <td class="tabular" style="width:16%"><div class="small tabular">{r.pp_ts?.toFixed(1) ?? '—'}</div><div class="bar"><div style="width:{((r.pp_ts || 0) / maxPp) * 100}%;background:var(--info)"></div></div></td>
+                <td class="tabular" style="width:16%"><div class="small tabular"><b>{r.tg_ts?.toFixed(1) ?? '—'}</b></div><div class="bar"><div style="width:{((r.tg_ts || 0) / maxTg) * 100}%;background:var(--ok)"></div></div></td>
+              {/if}
+              <td><button class="sm ghost danger icon" title={t('Удалить')} aria-label={t('Удалить')} onclick={() => del(r)}><Icon name="trash" size={14} /></button></td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  </div>
+{/if}
 {/if}

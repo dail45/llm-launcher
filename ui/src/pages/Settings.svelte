@@ -8,6 +8,8 @@
   import Modal from '../components/Modal.svelte'
   import Qr from '../components/Qr.svelte'
   import UpdateCard from '../components/UpdateCard.svelte'
+  import Icon from '../components/Icon.svelte'
+  import EmptyState from '../components/EmptyState.svelte'
 
   let tab = $state(new URLSearchParams(app.route.split('?')[1] || '').get('tab') || 'general')
   $effect(() => {
@@ -16,6 +18,7 @@
   })
   let s = $state<any>(null)
   let orig = ''
+  let origCacheText = $state('')
   let pw1 = $state('')
   let pw2 = $state('')
   let keys = $state<any[]>([])
@@ -78,7 +81,7 @@
     try { await api.put('/api/mcp/servers/' + x.id, { ...x, enabled: !x.enabled }); await loadMcp() } catch (e) { app.err(e) }
   }
   async function delMcp(x: any) {
-    if (!(await confirmDlg(t('Удалить MCP-сервер?'), x.name))) return
+    if (!(await confirmDlg(t('Удалить MCP-сервер?'), x.name, { danger: true }))) return
     try { await api.del('/api/mcp/servers/' + x.id); await loadMcp() } catch (e) { app.err(e) }
   }
 
@@ -87,6 +90,7 @@
       s = await api.get('/api/settings')
       orig = JSON.stringify(s)
       cacheText = Object.entries(s.custom_cache_bits || {}).map(([k, v]) => `${k}=${v}`).join('\n')
+      origCacheText = cacheText
       gameText = (s.game_processes || []).join('\n')
       ignoreText = (s.game_ignore || []).join('\n')
       ;[keys, sessions, aliases] = await Promise.all([api.get('/api/keys'), api.get('/api/auth/sessions'), api.get('/api/aliases')])
@@ -94,7 +98,7 @@
     } catch (e) { app.err(e) }
   }
   onMount(load)
-  const dirty = $derived(s && (JSON.stringify(s) !== orig || cacheText !== Object.entries(s.custom_cache_bits || {}).map(([k, v]) => `${k}=${v}`).join('\n') || gameText !== (s.game_processes || []).join('\n') || ignoreText !== (s.game_ignore || []).join('\n')))
+  const dirty = $derived(s && (JSON.stringify(s) !== orig || cacheText !== origCacheText || gameText !== (s.game_processes || []).join('\n') || ignoreText !== (s.game_ignore || []).join('\n')))
 
   async function save() {
     const bits: Record<string, number> = {}
@@ -157,23 +161,25 @@
   const asText = (a: any) => (Array.isArray(a) ? a.join('\n') : a)
 </script>
 
-<div class="row" style="margin-bottom:12px">
-  <h1 style="margin:0">{t('Настройки')}</h1>
+<div class="page-hd">
+  <h1>{t('Настройки')}</h1>
   <span class="sp"></span>
   {#if dirty}<span class="small warn">{t('Есть несохранённые изменения')}</span>{/if}
   <button class="primary" disabled={!dirty} onclick={save}>{t('Сохранить')}</button>
 </div>
 
-{#if s}
+{#if !s}
+  <div class="empty row" style="justify-content:center"><span class="spin"></span> {t('Загрузка...')}</div>
+{:else}
   <div class="tabs">
     <button class:on={tab === 'general'} onclick={() => (tab = 'general')}>{t('Общие')}</button>
     <button class:on={tab === 'network'} onclick={() => (tab = 'network')}>{t('Сеть и доступ')}</button>
     <button class:on={tab === 'security'} onclick={() => { tab = 'security'; loadSec() }}>{t('Безопасность')}</button>
     <button class:on={tab === 'models'} onclick={() => (tab = 'models')}>{t('Память и запуск')}</button>
     <button class:on={tab === 'downloads'} onclick={() => (tab = 'downloads')}>{t('Загрузки')}</button>
-    <button class:on={tab === 'game'} onclick={() => { tab = 'game'; loadGpuProcs() }}>🎮 {t('Игровой режим')}</button>
-    <button class:on={tab === 'mcp'} onclick={() => { tab = 'mcp'; loadMcp() }}>MCP</button>
-    <button class:on={tab === 'update'} onclick={() => (tab = 'update')}>⬆ {t('Обновление')}{#if app.update?.available}<span class="badge ok">v{app.update.latest}</span>{/if}</button>
+    <button class:on={tab === 'game'} onclick={() => { tab = 'game'; loadGpuProcs() }}><Icon name="gamepad" size={14} /> {t('Игровой режим')}</button>
+    <button class:on={tab === 'mcp'} onclick={() => { tab = 'mcp'; loadMcp() }}><Icon name="wrench" size={14} /> MCP</button>
+    <button class:on={tab === 'update'} onclick={() => (tab = 'update')}><Icon name="upload" size={14} /> {t('Обновление')}{#if app.update?.available}<span class="badge ok">v{app.update.latest}</span>{/if}</button>
     <button class:on={tab === 'backup'} onclick={() => (tab = 'backup')}>{t('Бэкап и о программе')}</button>
   </div>
 
@@ -182,7 +188,7 @@
       <label class="field"><span>{t('Язык')}</span><select bind:value={s.language}><option value="ru">Русский</option><option value="en">English</option></select></label>
       <label class="field"><span>{t('Тема')}</span><select bind:value={s.theme} onchange={() => { document.documentElement.dataset.theme = s.theme; localStorage.setItem('lll_theme', s.theme) }}><option value="dark">{t('Тёмная')}</option><option value="light">{t('Светлая')}</option></select></label>
       <label class="chk"><input type="checkbox" bind:checked={s.start_minimized} /> {t('Запускать свёрнутым в трей')}</label>
-      <label class="chk"><input type="checkbox" bind:checked={s.check_updates} /> {t('Проверять обновления сборок llama.cpp')}</label>
+      <label class="chk"><input type="checkbox" bind:checked={s.check_updates} /> {t('Проверять обновления сборок движков')}</label>
       {#if autostart !== null}
         <label class="chk"><input type="checkbox" checked={autostart} onchange={(e) => setAutostart(e.currentTarget.checked)} /> {t('Запускать вместе с Windows')}</label>
       {/if}
@@ -195,11 +201,11 @@
         <label class="field"><span>{t('Интерфейс: порт')}</span><input type="number" bind:value={s.ui_port} /></label>
         <label class="field"><span>{t('Роутер OpenAI: адрес')}</span><input bind:value={s.router_bind} /></label>
         <label class="field"><span>{t('Роутер OpenAI: порт')}</span><input type="number" bind:value={s.router_port} /></label>
-        <label class="field"><span>{t('Внутренние порты llama-server: с')}</span><input type="number" bind:value={s.internal_port_start} /></label>
+        <label class="field"><span>{t('Внутренние порты инстансов: с')}</span><input type="number" bind:value={s.internal_port_start} /></label>
         <label class="field"><span>{t('по')}</span><input type="number" bind:value={s.internal_port_end} /></label>
       </div>
       {#if app.status.lan_ip}<div class="small muted">{t('IP этого компьютера в сети')}: <code>{app.status.lan_ip}</code></div>{/if}
-      <h3 style="margin:6px 0 0">🔒 HTTPS</h3>
+      <h3 class="row" style="margin:6px 0 0"><Icon name="lock" size={15} /> HTTPS</h3>
       <label class="switch"><input type="checkbox" bind:checked={s.https_enabled} /> {t('Дополнительно слушать HTTPS')}</label>
       {#if s.https_enabled}
         <div class="grid g3">
@@ -219,7 +225,7 @@
       </div>
     </div>
     <div class="card col" style="margin-top:12px">
-      <h3 style="margin:0">📱 {t('Телефон')}</h3>
+      <h3 class="row" style="margin:0"><Icon name="smartphone" size={16} /> {t('Телефон')}</h3>
       {#if !app.status.lan_ip || app.status.ui_bind === '127.0.0.1' || app.status.ui_bind === 'localhost'}
         <div class="alert warn small">{t('Сейчас интерфейс доступен только с этого компьютера. Укажите адрес 0.0.0.0 выше, задайте пароль и сохраните.')}</div>
       {:else}
@@ -232,7 +238,12 @@
           <Qr text={urls[0]} />
           <div class="col small" style="flex:1;min-width:220px">
             <div>{t('Отсканируйте код камерой телефона (телефон должен быть в той же Wi-Fi сети) или откройте адрес:')}</div>
-            {#each urls as u}<div class="row nw"><code class="ell">{u}</code><button class="ghost sm" onclick={() => copy(u)}>📋</button></div>{/each}
+            {#each urls as u}
+              <div class="row nw">
+                <code class="ell">{u}</code>
+                <button class="ghost sm icon" title={t('Копировать')} aria-label={t('Копировать')} onclick={() => { copy(u); app.toast('success', t('Скопировано')) }}><Icon name="copy" size={14} /></button>
+              </div>
+            {/each}
             <div class="muted">{t('Установка как приложения: Android/Chrome — «Установить приложение» в меню «Ещё» или в меню браузера (нужен HTTPS); iPhone/Safari — «Поделиться» → «На экран „Домой“» (работает и по HTTP).')}</div>
             {#if s.https_enabled && !app.status.https_port}<div class="alert warn">{t('HTTPS включён, но не запущен — сохраните настройки или проверьте пути к сертификату.')}</div>{/if}
           </div>
@@ -255,35 +266,54 @@
       <div class="card col">
         <h3 style="margin:0">{t('Активные сессии')}</h3>
         {#each sessions as x}
-          <div class="row small"><span class="ell" style="flex:1" title={x.device}>{x.device || '—'}</span><span class="dim">{x.ip}</span><span class="dim">{date(x.last_seen)}</span><button class="ghost sm danger" onclick={() => delSession(x)}>✕</button></div>
+          <div class="row small">
+            <span class="ell" style="flex:1" title={x.device}>{x.device || '—'}</span>
+            <span class="dim tabular">{x.ip}</span>
+            <span class="dim tabular">{date(x.last_seen)}</span>
+            <button class="ghost sm danger icon" title={t('Удалить')} aria-label={t('Удалить')} onclick={() => delSession(x)}><Icon name="x" size={13} /></button>
+          </div>
         {/each}
         {#if !sessions.length}<div class="dim small">{t('Нет')}</div>{/if}
       </div>
     </div>
     <div class="card" style="margin-top:12px">
       <div class="row"><h3 style="margin:0">{t('API-ключи')}</h3><span class="sp"></span>
-        <button class="primary sm" onclick={() => (keyForm = { name: '', scopes: '*', can_load: true, can_manage: false, expires: '' })}>+ {t('Ключ')}</button></div>
+        <button class="primary sm" onclick={() => (keyForm = { name: '', scopes: '*', can_load: true, can_manage: false, expires: '' })}><Icon name="plus" size={13} /> {t('Ключ')}</button></div>
       <div class="small muted" style="margin:6px 0">{t('Для клиентов роутера (Open WebUI, IDE, скрипты): Authorization: Bearer lll_… Можно ограничить алиасы (через запятую, * — все), запретить загрузку моделей.')}</div>
-      <table>
-        <thead><tr><th>{t('Имя')}</th><th>{t('Префикс')}</th><th>{t('Алиасы')}</th><th>{t('Права')}</th><th>{t('Использован')}</th><th>{t('Истекает')}</th><th></th></tr></thead>
-        <tbody>
-          {#each keys as k}
-            <tr>
-              <td>{k.name}</td><td><code>{k.prefix}…</code></td><td class="small">{k.scopes.join(', ')}</td>
-              <td class="small">{k.can_load ? t('загрузка') : ''} {k.can_manage ? t('управление') : ''}</td>
-              <td class="small">{date(k.last_used)}</td><td class="small">{k.expires_at ? date(k.expires_at) : '∞'}</td>
-              <td class="nw" style="text-align:right"><div class="row" style="justify-content:flex-end"><button class="sm ghost" onclick={() => (keyForm = { ...k, scopes: k.scopes.join(', '), expires: k.expires_at ? new Date(k.expires_at * 1000).toISOString().slice(0, 10) : '' })}>✎</button><button class="sm ghost danger" onclick={() => delKey(k)}>✕</button></div></td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-      {#if !keys.length}<div class="empty">{t('Ключей нет')}</div>{/if}
+      {#if !keys.length}
+        <EmptyState
+          icon="lock"
+          title={t('Ключей нет')}
+          description={t('Создайте API-ключ для доступа к роутеру из внешних клиентов.')}
+        />
+      {:else}
+        <div class="table-wrapper">
+          <table>
+            <thead><tr><th>{t('Имя')}</th><th>{t('Префикс')}</th><th>{t('Алиасы')}</th><th>{t('Права')}</th><th>{t('Использован')}</th><th>{t('Истекает')}</th><th></th></tr></thead>
+            <tbody>
+              {#each keys as k}
+                <tr>
+                  <td>{k.name}</td><td><code>{k.prefix}…</code></td><td class="small">{k.scopes.join(', ')}</td>
+                  <td class="small">{k.can_load ? t('загрузка') : ''} {k.can_manage ? t('управление') : ''}</td>
+                  <td class="small tabular">{date(k.last_used)}</td><td class="small tabular">{k.expires_at ? date(k.expires_at) : '∞'}</td>
+                  <td class="nw" style="text-align:right">
+                    <div class="row" style="justify-content:flex-end">
+                      <button class="sm ghost icon" title={t('Изменить')} aria-label={t('Изменить')} onclick={() => (keyForm = { ...k, scopes: k.scopes.join(', '), expires: k.expires_at ? new Date(k.expires_at * 1000).toISOString().slice(0, 10) : '' })}><Icon name="edit" size={14} /></button>
+                      <button class="sm ghost danger icon" title={t('Удалить')} aria-label={t('Удалить')} onclick={() => delKey(k)}><Icon name="trash" size={14} /></button>
+                    </div>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
     </div>
     <div class="card" style="margin-top:12px">
       <h3 style="margin-top:0">{t('Журнал безопасности')}</h3>
-      <div class="scroll" style="max-height:300px">
+      <div class="table-wrapper" style="max-height:300px;overflow-y:auto">
         <table><tbody>
-          {#each seclog as r}<tr><td class="small">{date(r.ts)}</td><td class="small"><span class="badge {r.event.includes('fail') || r.event.includes('denied') ? 'bad' : ''}">{r.event}</span></td><td class="small">{r.ip}</td><td class="small muted">{r.detail}</td></tr>{/each}
+          {#each seclog as r}<tr><td class="small tabular">{date(r.ts)}</td><td class="small"><span class="badge {r.event.includes('fail') || r.event.includes('denied') ? 'bad' : ''}">{r.event}</span></td><td class="small tabular">{r.ip}</td><td class="small muted">{r.detail}</td></tr>{/each}
         </tbody></table>
         {#if !seclog.length}<div class="dim small">{t('Пусто')}</div>{/if}
       </div>
@@ -305,7 +335,7 @@
   {:else if tab === 'downloads'}
     <div class="card grid g2">
       <label class="field"><span>{t('Папка для моделей')}</span><input bind:value={s.download_dir} /></label>
-      <label class="field"><span>{t('Папка для сборок llama.cpp')}</span><input bind:value={s.backends_dir} /></label>
+      <label class="field"><span>{t('Папка для сборок движков')}</span><input bind:value={s.backends_dir} /></label>
       <label class="field"><span>{t('HF-токен (для gated-моделей)')}</span><input type="password" bind:value={s.hf_token} placeholder="hf_…" /></label>
       <label class="field"><span>{t('HF endpoint (зеркало)')}</span><input bind:value={s.hf_endpoint} /></label>
       <label class="field"><span>{t('GitHub-токен (лимиты API)')}</span><input type="password" bind:value={s.github_token} /></label>
@@ -318,7 +348,7 @@
         <label class="switch"><input type="checkbox" bind:checked={s.game_mode} /> <b>{t('Игровой режим')}</b></label>
         <span class="sp"></span>
         {#if app.game.active}
-          <span class="badge warn">🎮 {app.game.reason === 'manual' ? t('включён вручную') : app.game.reason}</span>
+          <span class="badge warn"><Icon name="gamepad" size={13} /> {app.game.reason === 'manual' ? t('включён вручную') : app.game.reason}</span>
           <button onclick={() => gameToggle(false)}>{t('Выключить сейчас')}</button>
         {:else}
           <span class="badge">{s.game_mode ? t('ожидает игру') : t('отключён')}</span>
@@ -344,39 +374,62 @@
         <label class="chk"><input type="checkbox" bind:checked={s.game_block_loads} /> {t('Не загружать модели по запросам, пока идёт игра')}</label>
         <label class="chk"><input type="checkbox" bind:checked={s.game_restore} /> {t('После игры снова запустить выгруженные модели')}</label>
         <label class="field"><span>{t('Выключать режим через, сек после выхода из игры')}</span><input type="number" min="0" bind:value={s.game_grace_secs} /></label>
-        <h3 style="margin:8px 0 0">{t('Сейчас используют GPU')} <button class="ghost sm" onclick={loadGpuProcs}>↻</button></h3>
-        <table><tbody>
-          {#each gpuProcs as g}
-            <tr><td class="small"><b>{g.name}</b> <span class="dim">pid {g.pid}</span></td><td class="small">{bytes(g.vram)}</td><td class="small">{g.util ? Math.round(g.util) + '%' : ''}</td>
-              <td class="nw" style="text-align:right"><div class="row" style="justify-content:flex-end"><button class="sm" onclick={() => addTo('game', g.name)}>+ {t('игра')}</button><button class="sm ghost" onclick={() => addTo('ignore', g.name)}>{t('игнор')}</button></div></td></tr>
-          {/each}
-        </tbody></table>
-        {#if !gpuProcs.length}<div class="dim small">{t('Нет данных (статистика по процессам доступна в Windows 10/11)')}</div>{/if}
+        <h3 class="row" style="margin:8px 0 0">{t('Сейчас используют GPU')} <button class="ghost sm icon" title={t('Обновить')} aria-label={t('Обновить')} onclick={loadGpuProcs}><Icon name="refresh" size={14} /></button></h3>
+        {#if gpuProcs.length}
+          <div class="table-wrapper">
+            <table><tbody>
+              {#each gpuProcs as g}
+                <tr>
+                  <td class="small"><b>{g.name}</b> <span class="dim tabular">pid {g.pid}</span></td>
+                  <td class="small tabular">{bytes(g.vram)}</td>
+                  <td class="small tabular">{g.util ? Math.round(g.util) + '%' : ''}</td>
+                  <td class="nw" style="text-align:right">
+                    <div class="row" style="justify-content:flex-end">
+                      <button class="sm" onclick={() => addTo('game', g.name)}><Icon name="plus" size={12} /> {t('игра')}</button>
+                      <button class="sm ghost" onclick={() => addTo('ignore', g.name)}>{t('игнор')}</button>
+                    </div>
+                  </td>
+                </tr>
+              {/each}
+            </tbody></table>
+          </div>
+        {:else}
+          <div class="dim small">{t('Нет данных (статистика по процессам доступна в Windows 10/11)')}</div>
+        {/if}
       </div>
     </div>
   {:else if tab === 'update'}
     <UpdateCard {s} />
   {:else if tab === 'mcp'}
     <div class="card col">
-      <div class="row"><h3 style="margin:0">{t('MCP-серверы')}</h3><span class="sp"></span><button class="primary" onclick={() => editMcp()}>+ {t('Добавить')}</button></div>
+      <div class="row"><h3 style="margin:0">{t('MCP-серверы')}</h3><span class="sp"></span><button class="primary" onclick={() => editMcp()}><Icon name="plus" size={14} /> {t('Добавить')}</button></div>
       <div class="small muted">{t('Инструменты MCP-серверов (файлы, поиск, базы данных, браузер…) становятся доступны модели во встроенном чате. Нужна модель с поддержкой tool calling и пресет с --jinja.')}</div>
-      <table><tbody>
-        {#each mcp as x}
-          <tr>
-            <td><b>{x.name}</b> <span class="badge">{x.transport}</span>{#if x.auto_approve}<span class="badge warn">{t('без подтверждения')}</span>{/if}
-              <div class="tiny dim ell" style="max-width:520px">{x.transport === 'http' ? x.url : [x.command, ...(x.args || [])].join(' ')}</div>
-              {#if x.status?.error}<div class="tiny" style="color:var(--bad)">{x.status.error}</div>{/if}</td>
-            <td class="small">{#if x.status?.connected}<span class="badge ok">● {x.status.tools} {t('инстр.')}</span>{:else if x.enabled}<span class="badge">{t('не подключён')}</span>{:else}<span class="badge">{t('выключен')}</span>{/if}</td>
-            <td class="nw" style="text-align:right"><div class="row" style="justify-content:flex-end">
-              <label class="switch"><input type="checkbox" checked={x.enabled} onchange={() => toggleMcp(x)} /></label>
-              <button class="sm" onclick={() => reconnectMcp(x)}>↻</button>
-              <button class="sm ghost" onclick={() => editMcp(x)}>✎</button>
-              <button class="sm ghost danger" onclick={() => delMcp(x)}>✕</button>
-            </div></td>
-          </tr>
-        {/each}
-      </tbody></table>
-      {#if !mcp.length}<div class="empty small">{t('Серверов пока нет. Пример: файловая система — npx -y @modelcontextprotocol/server-filesystem C:\\Users\\me\\Documents')}</div>{/if}
+      {#if !mcp.length}
+        <EmptyState
+          icon="wrench"
+          title={t('MCP-серверов нет')}
+          description={t('Серверов пока нет. Пример: файловая система — npx -y @modelcontextprotocol/server-filesystem C:\\Users\\me\\Documents')}
+        />
+      {:else}
+        <div class="table-wrapper">
+          <table><tbody>
+            {#each mcp as x}
+              <tr>
+                <td><b>{x.name}</b> <span class="badge">{x.transport}</span>{#if x.auto_approve}<span class="badge warn">{t('без подтверждения')}</span>{/if}
+                  <div class="tiny dim ell" style="max-width:520px">{x.transport === 'http' ? x.url : [x.command, ...(x.args || [])].join(' ')}</div>
+                  {#if x.status?.error}<div class="tiny bad">{x.status.error}</div>{/if}</td>
+                <td class="small">{#if x.status?.connected}<span class="badge ok"><Icon name="check" size={11} /> {x.status.tools} {t('инстр.')}</span>{:else if x.enabled}<span class="badge">{t('не подключён')}</span>{:else}<span class="badge">{t('выключен')}</span>{/if}</td>
+                <td class="nw" style="text-align:right"><div class="row" style="justify-content:flex-end">
+                  <label class="switch"><input type="checkbox" checked={x.enabled} onchange={() => toggleMcp(x)} /></label>
+                  <button class="sm icon" title={t('Переподключить')} aria-label={t('Переподключить')} onclick={() => reconnectMcp(x)}><Icon name="refresh" size={14} /></button>
+                  <button class="sm ghost icon" title={t('Изменить')} aria-label={t('Изменить')} onclick={() => editMcp(x)}><Icon name="edit" size={14} /></button>
+                  <button class="sm ghost danger icon" title={t('Удалить')} aria-label={t('Удалить')} onclick={() => delMcp(x)}><Icon name="trash" size={14} /></button>
+                </div></td>
+              </tr>
+            {/each}
+          </tbody></table>
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="grid g2">
@@ -384,7 +437,7 @@
         <h3 style="margin:0">{t('Резервная копия')}</h3>
         <div class="small muted">{t('Сборки, модели (метаданные), пресеты, алиасы, ключи, настройки, история бенчмарков. Файлы моделей не включаются.')}</div>
         <div class="row">
-          <button class="primary" onclick={() => download('/api/backup', `llama-launcher-backup-${new Date().toISOString().slice(0, 10)}.zip`).catch((e) => app.err(e))}>⇩ {t('Скачать бэкап')}</button>
+          <button class="primary" onclick={() => download('/api/backup', `llama-launcher-backup-${new Date().toISOString().slice(0, 10)}.zip`).catch((e) => app.err(e))}><Icon name="download" size={14} /> {t('Скачать бэкап')}</button>
           <button onclick={() => restoreEl?.click()}>{t('Восстановить…')}</button>
           <input type="file" accept=".zip" hidden bind:this={restoreEl} onchange={doRestore} />
         </div>
@@ -395,10 +448,10 @@
           <span>{t('Версия')}</span><span><b>v{app.status.version}</b></span>
           {#if app.status.commit}<span>{t('Коммит')}</span><a href={'https://github.com/dail45/llm-launcher/commit/' + app.status.commit} target="_blank" rel="noreferrer"><code>{app.status.commit}</code></a>{/if}
           {#if app.status.build_date}<span>{t('Дата сборки')}</span><span>{app.status.build_date}</span>{/if}
-          <span>{t('Релизы')}</span><a href="https://github.com/dail45/llm-launcher/releases" target="_blank" rel="noreferrer">GitHub Releases ↗</a>
+          <span>{t('Релизы')}</span><a href="https://github.com/dail45/llm-launcher/releases" target="_blank" rel="noreferrer" class="row" style="gap:4px">GitHub Releases <Icon name="external" size={13} /></a>
           <span>{t('Данные')}</span><code style="word-break:break-all">{app.status.data_dir}</code>
-          <span>UI</span><span>{app.status.ui_bind}:{app.status.ui_port}</span>
-          <span>{t('Роутер')}</span><span>{app.status.router_bind}:{app.status.router_port}</span>
+          <span>UI</span><span class="tabular">{app.status.ui_bind}:{app.status.ui_port}</span>
+          <span>{t('Роутер')}</span><span class="tabular">{app.status.router_bind}:{app.status.router_port}</span>
         </div>
       </div>
     </div>
@@ -421,8 +474,11 @@
       {/if}
       <label class="chk"><input type="checkbox" bind:checked={mcpForm.enabled} /> {t('Включён')}</label>
       <label class="chk"><input type="checkbox" bind:checked={mcpForm.auto_approve} /> {t('Выполнять вызовы без подтверждения')}</label>
-      <div class="row"><span class="sp"></span><button onclick={() => (mcpForm = null)}>{t('Отмена')}</button><button class="primary" disabled={mcpBusy || !mcpForm.name} onclick={saveMcp}>{mcpBusy ? t('Подключение…') : t('Сохранить')}</button></div>
     </div>
+    {#snippet footer()}
+      <button onclick={() => (mcpForm = null)}>{t('Отмена')}</button>
+      <button class="primary" disabled={mcpBusy || !mcpForm.name} onclick={saveMcp}>{mcpBusy ? t('Подключение…') : t('Сохранить')}</button>
+    {/snippet}
   </Modal>
 {/if}
 
@@ -446,6 +502,9 @@
 {#if newSecret}
   <Modal title={t('Ключ создан')} width="560px" onclose={() => (newSecret = '')}>
     <div class="alert warn">{t('Скопируйте ключ сейчас — повторно он показан не будет.')}</div>
-    <div class="row" style="margin-top:10px"><pre style="flex:1">{newSecret}</pre><button onclick={() => { copy(newSecret); app.toast('success', t('Скопировано')) }}>📋</button></div>
+    <div class="row" style="margin-top:10px">
+      <pre style="flex:1">{newSecret}</pre>
+      <button class="icon" title={t('Копировать')} aria-label={t('Копировать')} onclick={() => { copy(newSecret); app.toast('success', t('Скопировано')) }}><Icon name="copy" size={14} /></button>
+    </div>
   </Modal>
 {/if}

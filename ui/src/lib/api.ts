@@ -1,7 +1,7 @@
 // API client: same-origin by default (UI is served by the launcher itself).
 const BASE: string = (window as any).__LLL_API__ ?? ''
 
-export class ApiErr extends Error {
+class ApiErr extends Error {
   status: number
   code?: string
   constructor(status: number, message: string, code?: string) {
@@ -65,7 +65,7 @@ export async function raw(path: string, init: RequestInit = {}, retry = true): P
   return r
 }
 
-export async function req<T = any>(method: string, path: string, body?: any): Promise<T> {
+async function req<T = any>(method: string, path: string, body?: any): Promise<T> {
   const init: RequestInit = { method }
   if (body !== undefined) {
     init.body = JSON.stringify(body)

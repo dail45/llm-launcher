@@ -16,7 +16,7 @@ const md = new Marked({
     // fenced / indented code: header with the language and a copy button
     code({ text, lang }: Tokens.Code) {
       const l = (lang || '').trim().split(/\s+/)[0]
-      return `<div class="cb"><div class="cbh"><span>${esc(l || 'text')}</span><button type="button" class="cbcopy">📋 ${esc(copyLabel)}</button></div><pre><code>${esc(text)}</code></pre></div>`
+      return `<div class="cb"><div class="cbh"><span>${esc(l || 'text')}</span><button type="button" class="cbcopy">${esc(copyLabel)}</button></div><pre><code>${esc(text)}</code></pre></div>`
     },
   },
 })

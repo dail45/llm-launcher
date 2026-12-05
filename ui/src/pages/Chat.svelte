@@ -22,9 +22,12 @@
   import { onMount, tick } from 'svelte'
   import { api, raw } from '../lib/api'
   import { app } from '../lib/state.svelte'
-  import { t } from '../lib/i18n.svelte'
+  import { t, lang } from '../lib/i18n.svelte'
   import { copy } from '../lib/fmt'
+  import { confirmDlg } from '../lib/dialog.svelte'
   import { renderMarkdown, setCopyLabel } from '../lib/markdown'
+  import Icon from '../components/Icon.svelte'
+  import EmptyState from '../components/EmptyState.svelte'
 
 
   let models = $state<any[]>([])
@@ -45,8 +48,19 @@
   }
 
   onMount(async () => {
+    const targetModel = new URLSearchParams(app.route.split('?')[1] || '').get('model')
     try { models = (await api.get('/api/router/models')).data } catch (e) { app.err(e) }
     if (!cur || !convs.includes(cur)) cur = convs[0] || newConv()
+    if (targetModel) {
+      if (cur && cur.messages.length === 0) {
+        cur.model = targetModel
+        persist()
+      } else {
+        const c = newConv()
+        c.model = targetModel
+        persist()
+      }
+    }
     if (useTools) loadTools()
     scroll(true)
   })
@@ -61,7 +75,8 @@
   function persist() {
     localStorage.setItem('lll_chats', JSON.stringify(convs.slice(0, 50).map((c) => ({ ...c, messages: c.messages.map((m) => ({ ...m, thinking: false })) }))))
   }
-  function delConv(c: Conv) {
+  async function delConv(c: Conv) {
+    if (c.messages.length > 0 && !(await confirmDlg(t('Удалить чат?'), c.title, { danger: true }))) return
     convs = convs.filter((x) => x.id !== c.id)
     cur = convs[0] || newConv()
     persist()
@@ -207,7 +222,7 @@
   async function runCalls(c: Conv, m: Msg) {
     for (const call of m.tool_calls || []) {
       const def = tools.find((x) => x.function === call.fn)
-      if (!def) { call.status = 'error'; call.result = 'Error: unknown tool ' + call.fn; continue }
+      if (!def) { call.status = 'error'; call.result = `${t('Ошибка: неизвестный инструмент')} ${call.fn}`; continue }
       Object.assign(call, { server_id: def.server_id, tool: def.name, server: def.server })
       if (def.auto_approve && call.status === 'pending') await execCall(call)
     }
@@ -216,12 +231,12 @@
   async function execCall(call: Call) {
     call.status = 'running'
     let args: any = {}
-    try { args = call.args ? JSON.parse(call.args) : {} } catch { call.status = 'error'; call.result = 'Error: invalid JSON arguments'; return }
+    try { args = call.args ? JSON.parse(call.args) : {} } catch { call.status = 'error'; call.result = t('Ошибка: некорректные JSON-аргументы'); return }
     try {
       const r = await api.post('/api/mcp/call', { server_id: call.server_id, name: call.tool, arguments: args })
       call.result = r.text + (r.images?.length ? `\n[${r.images.length} image(s)]` : '')
       call.status = r.is_error ? 'error' : 'done'
-    } catch (e: any) { call.status = 'error'; call.result = 'Error: ' + e.message }
+    } catch (e: any) { call.status = 'error'; call.result = `${t('Ошибка')}: ${e.message}` }
   }
   async function decide(c: Conv, m: Msg, call: Call, ok: boolean) {
     if (ok) await execCall(call)
@@ -242,16 +257,28 @@
   function stop() {
     ctrl?.abort()
   }
-  setCopyLabel(t('Копировать'))
+  $effect(() => {
+    lang.v
+    setCopyLabel(t('Копировать'))
+  })
+  function renderMd(src: string) {
+    void lang.v
+    setCopyLabel(t('Копировать'))
+    return renderMarkdown(src)
+  }
+  async function copyMsg(text: string) {
+    await copy(text)
+    app.toast('success', t('Скопировано'))
+  }
   // copy buttons inside rendered code blocks (event delegation: the HTML comes from {@html})
   async function onMsgsClick(e: MouseEvent) {
     const b = (e.target as HTMLElement).closest('.cbcopy') as HTMLButtonElement | null
     if (!b) return
     const code = b.closest('.cb')?.querySelector('code')?.textContent ?? ''
     await copy(code)
-    b.textContent = '✓ ' + t('Скопировано')
+    b.textContent = t('Скопировано')
     b.classList.add('done')
-    setTimeout(() => { b.textContent = '📋 ' + t('Копировать'); b.classList.remove('done') }, 1500)
+    setTimeout(() => { b.textContent = t('Копировать'); b.classList.remove('done') }, 1500)
   }
   function key(e: KeyboardEvent) {
     // on touch keyboards Enter inserts a new line; sending is done with the button
@@ -260,28 +287,28 @@
 </script>
 
 <div class="chat">
-  {#if showList}<button class="scrim" aria-label="close" onclick={() => (showList = false)}></button>{/if}
+  {#if showList}<button class="scrim" aria-label={t('Закрыть')} onclick={() => (showList = false)}></button>{/if}
   <div class="list col" class:open={showList}>
-    <button class="primary" onclick={() => { newConv(); showList = false }}>+ {t('Новый чат')}</button>
+    <button class="primary" onclick={() => { newConv(); showList = false }}><Icon name="plus" size={14} /> {t('Новый чат')}</button>
     {#each convs as c (c.id)}
       <div class="row nw ci" class:on={cur?.id === c.id}>
         <button class="ghost" style="flex:1;justify-content:flex-start;overflow:hidden" onclick={() => { cur = c; showList = false }}><span class="ell">{c.title}</span></button>
-        <button class="ghost sm" onclick={() => delConv(c)}>✕</button>
+        <button class="ghost sm icon" title={t('Удалить')} aria-label={t('Удалить')} onclick={() => delConv(c)}><Icon name="x" size={13} /></button>
       </div>
     {/each}
   </div>
   {#if cur}
     <div class="main">
       <div class="row top">
-        <button class="sm mob" title={t('Чаты')} onclick={() => (showList = true)}><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="3" width="14" height="1.6" rx=".8"/><rect x="1" y="7.2" width="14" height="1.6" rx=".8"/><rect x="1" y="11.4" width="14" height="1.6" rx=".8"/></svg> <span class="badge">{convs.length}</span></button>
+        <button class="sm mob" title={t('Чаты')} aria-label={t('Чаты')} onclick={() => (showList = true)}><Icon name="menu" size={16} /> <span class="badge tabular">{convs.length}</span></button>
         <select bind:value={cur.model} onchange={persist} class="msel">
           {#each models as m}<option value={m.id}>{m.meta?.loaded ? '● ' : ''}{m.id}</option>{/each}
         </select>
         <span class="small dim desk">{models.find((m) => m.id === cur?.model)?.meta?.loaded ? t('загружена') : t('загрузится при первом запросе')}</span>
         <span class="sp"></span>
-        <label class="switch small" title={t('Инструменты MCP-серверов (Настройки → MCP)')}><input type="checkbox" checked={useTools} onchange={(e) => setTools((e.target as HTMLInputElement).checked)} /> 🔧 <span class="desk">{t('Инструменты')}</span>
-          {#if useTools}{#if toolsLoading}<span class="spin"></span>{:else}<span class="badge {tools.length ? 'ok' : ''}">{tools.length}</span>{/if}{/if}</label>
-        <button class="sm" onclick={() => (showSettings = !showSettings)}>⚙ <span class="desk">{t('Параметры')}</span></button>
+        <label class="switch small" title={t('Инструменты MCP-серверов (Настройки → MCP)')}><input type="checkbox" checked={useTools} onchange={(e) => setTools((e.target as HTMLInputElement).checked)} /> <Icon name="wrench" size={14} /> <span class="desk">{t('Инструменты')}</span>
+          {#if useTools}{#if toolsLoading}<span class="spin"></span>{:else}<span class="badge tabular {tools.length ? 'ok' : ''}">{tools.length}</span>{/if}{/if}</label>
+        <button class="sm" onclick={() => (showSettings = !showSettings)}><Icon name="sliders" size={14} /> <span class="desk">{t('Параметры')}</span></button>
       </div>
       {#if useTools && !toolsLoading && (toolErrors.length || !tools.length)}
         <div class="alert warn small" style="margin-bottom:8px">
@@ -294,36 +321,50 @@
           <label class="field"><span>{t('Системный промпт')}</span><textarea rows="3" bind:value={cur.system} onchange={persist} style="font-family:inherit"></textarea>
             <span class="hint">{t('Пусто — использовать промпт пресета. Объединение со своим промптом настраивается в пресете.')}</span></label>
           <div class="row">
-            <label class="row small">temperature <input type="range" min="0" max="2" step="0.05" bind:value={temp} /> {temp}</label>
+            <label class="row small">temperature <input type="range" min="0" max="2" step="0.05" bind:value={temp} /> <span class="tabular">{temp}</span></label>
             <label class="row small">max_tokens <input type="number" bind:value={maxTokens} style="width:90px" placeholder="0 = ∞" /></label>
           </div>
         </div>
       {/if}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="msgs" bind:this={box} onclick={onMsgsClick}>
-        {#if !cur.messages.length}<div class="empty">{t('Напишите сообщение. Ответ и размышления модели отображаются по мере генерации.')}</div>{/if}
+        {#if !cur.messages.length}
+          <div class="empty-wrap">
+            <EmptyState
+              icon="chat"
+              title={t('Начните диалог')}
+              description={t('Напишите сообщение. Ответ и размышления модели отображаются по мере генерации.')}
+            />
+          </div>
+        {/if}
         {#each cur.messages as m, i}
           {#if m.role !== 'tool'}
           <div class="msg {m.role}">
             {#if m.images?.length}<div class="row">{#each m.images as u}<img src={u} alt="" class="thumb" />{/each}</div>{/if}
             {#if m.reasoning}
               <details class="think" bind:open={m.thinkOpen}>
-                <summary class="small">{#if m.thinking}<span class="spin"></span> {t('Думает…')}{:else}💭 {t('Размышления')}{/if} <span class="dim">({m.reasoningTok ? m.reasoningTok : '≈' + Math.round(m.reasoning.length / 4)} {t('ток.')})</span></summary>
+                <summary class="small">
+                  <span class="row nw" style="gap:6px;display:inline-flex">
+                    {#if m.thinking}<span class="spin"></span> {t('Думает…')}{:else}<Icon name="sparkles" size={13} /> {t('Размышления')}{/if}
+                    <span class="dim tabular">({m.reasoningTok ? m.reasoningTok : '≈' + Math.round(m.reasoning.length / 4)} {t('ток.')})</span>
+                  </span>
+                </summary>
                 <div class="tt">{m.reasoning}</div>
               </details>
             {:else if m.thinking && !m.content}
-              <div class="dim small"><span class="spin"></span> {t('Ожидание ответа… (модель может загружаться)')}</div>
+              <div class="dim small row" style="gap:6px"><span class="spin"></span> {t('Ожидание ответа… (модель может загружаться)')}</div>
             {/if}
             {#if m.role === 'assistant'}
-              {#if m.content}<div class="md">{@html renderMarkdown(m.content)}</div>{/if}
+              {#if m.content}<div class="md">{@html renderMd(m.content)}</div>{/if}
             {:else if m.content}<div class="tx">{m.content}</div>{/if}
             {#each m.tool_calls || [] as call}
               <div class="call {call.status}">
                 <button class="ghost sm hdr" onclick={() => (call.open = !call.open)}>
-                  🔧 <b>{call.tool || call.fn}</b>{#if call.server}<span class="dim"> · {call.server}</span>{/if}
+                  <Icon name="wrench" size={13} class="dim" />
+                  <b>{call.tool || call.fn}</b>{#if call.server}<span class="dim"> · {call.server}</span>{/if}
                   <span class="dim mono ell" style="max-width:360px">{call.args}</span>
                   <span class="sp"></span>
-                  {#if call.status === 'running'}<span class="spin"></span>{:else if call.status === 'done'}<span class="badge ok">✓</span>{:else if call.status === 'error'}<span class="badge bad">{t('ошибка')}</span>{:else if call.status === 'denied'}<span class="badge">{t('отклонён')}</span>{/if}
+                  {#if call.status === 'running'}<span class="spin"></span>{:else if call.status === 'done'}<span class="badge ok"><Icon name="check" size={11} /></span>{:else if call.status === 'error'}<span class="badge bad"><Icon name="warning" size={11} /> {t('ошибка')}</span>{:else if call.status === 'denied'}<span class="badge">{t('отклонён')}</span>{/if}
                 </button>
                 {#if call.status === 'pending' && !busy}
                   <div class="row small" style="margin-top:6px"><span class="muted">{t('Модель хочет вызвать инструмент. Выполнить?')}</span><span class="sp"></span>
@@ -336,10 +377,10 @@
             {#if m.error}<div class="alert bad small">{m.error}</div>{/if}
             {#if m.role === 'assistant' && !m.thinking}
               <div class="row tiny dim meta">
-                {#if m.stats}<span>{m.stats}</span>{/if}
+                {#if m.stats}<span class="tabular">{m.stats}</span>{/if}
                 <span class="sp"></span>
-                <button class="ghost sm" onclick={() => copy(m.content)}>📋</button>
-                {#if i === cur.messages.length - 1}<button class="ghost sm" onclick={regenerate}>↻</button>{/if}
+                <button class="ghost sm icon" title={t('Копировать')} aria-label={t('Копировать')} onclick={() => copyMsg(m.content)}><Icon name="copy" size={13} /></button>
+                {#if i === cur.messages.length - 1}<button class="ghost sm icon" title={t('Повторить')} aria-label={t('Повторить')} onclick={regenerate}><Icon name="refresh" size={13} /></button>{/if}
               </div>
             {/if}
           </div>
@@ -348,10 +389,10 @@
       </div>
       {#if images.length}<div class="row" style="margin-bottom:6px">{#each images as u, k}<button class="ghost" onclick={() => (images = images.filter((_, j) => j !== k))}><img src={u} alt="" class="thumb" /></button>{/each}</div>{/if}
       <div class="row nw inp">
-        <button class="ghost" title={t('Прикрепить изображение (нужен mmproj)')} onclick={() => fileEl?.click()}>🖼</button>
+        <button class="ghost icon" title={t('Прикрепить изображение (нужен mmproj)')} aria-label={t('Прикрепить изображение (нужен mmproj)')} onclick={() => fileEl?.click()}><Icon name="image" size={18} /></button>
         <input type="file" accept="image/*" multiple hidden bind:this={fileEl} onchange={pickImages} />
         <textarea rows="2" bind:value={input} onkeydown={key} placeholder={touch ? t('Сообщение…') : t('Сообщение… (Enter — отправить, Shift+Enter — новая строка)')} style="font-family:inherit;font-size:14px"></textarea>
-        {#if busy}<button class="danger" onclick={stop}>■ {t('Стоп')}</button>{:else}<button class="primary" onclick={send} title={t('Отправить')}><span class="desk">{t('Отправить')}</span><span class="mob"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg></span></button>{/if}
+        {#if busy}<button class="danger" onclick={stop}><Icon name="stop" size={14} /> {t('Стоп')}</button>{:else}<button class="primary" onclick={send} title={t('Отправить')}><span class="desk">{t('Отправить')}</span><span class="mob"><Icon name="send" size={16} /></span></button>{/if}
       </div>
     </div>
   {/if}
@@ -397,22 +438,25 @@
      CSS-only wrapping keeps the original code intact when copied. */
   .md :global(.cb pre) { min-width: 0; max-width: 100%; margin: 0; border: 0; border-radius: 0; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: auto; word-break: normal; background: transparent; }
   .code { margin: 6px 0; }
-  .think { margin-bottom: 6px; border-left: 3px solid var(--fg3); padding-left: 10px; }
+  .empty-wrap { margin: auto 0; }
+  .think { margin-bottom: 8px; border-left: 3px solid var(--line); padding: 4px 10px; background: var(--bg3); border-radius: 0 var(--r-sm) var(--r-sm) 0; }
   .think summary { cursor: pointer; color: var(--fg2); }
   .tt { white-space: pre-wrap; color: var(--fg3); font-size: 13px; max-height: 360px; overflow: auto; margin-top: 4px; }
   .meta { margin-top: 6px; }
   .thumb { width: 64px; height: 64px; object-fit: cover; border-radius: 6px; }
   .inp textarea { flex: 1; }
-  .call { border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; margin: 6px 0; background: var(--bg3); }
+  .call { border: 1px solid var(--line); border-radius: var(--r); padding: 6px 10px; margin: 6px 0; background: var(--bg3); }
+  .call.done { border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
+  .call.pending { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
   .call.error { border-color: color-mix(in srgb, var(--bad) 50%, var(--line)); }
   .call .hdr { width: 100%; justify-content: flex-start; gap: 6px; padding: 2px 0; }
   .call pre { max-height: 240px; overflow: auto; margin: 4px 0; white-space: pre-wrap; }
   .call .res { color: var(--fg2); }
-  @media (max-width: 800px) {
+  @media (max-width: 760px) {
     .chat { grid-template-columns: minmax(0, 1fr); }
     .list { display: none; }
-    .list.open { display: flex; position: fixed; z-index: 40; left: 0; top: 0; bottom: 0; width: min(300px, 82vw); background: var(--bg2); border-right: 1px solid var(--line); padding: calc(12px + env(safe-area-inset-top)) 10px 12px; box-shadow: 0 0 40px rgba(0, 0, 0, .5); }
-    .scrim { display: block; position: fixed; inset: 0; z-index: 39; background: rgba(0, 0, 0, .45); border: 0; border-radius: 0; padding: 0; }
+    .list.open { display: flex; position: fixed; z-index: 40; left: 0; top: 0; bottom: 0; width: min(300px, 82vw); background: var(--bg2); border-right: 1px solid var(--line); padding: calc(12px + env(safe-area-inset-top)) 10px 12px; box-shadow: var(--shadow); }
+    .scrim { display: block; position: fixed; inset: 0; z-index: 39; background: color-mix(in srgb, var(--bg) 65%, transparent); border: 0; border-radius: 0; padding: 0; }
     .mob { display: inline-flex; }
     .desk { display: none; }
     .msel { flex: 1; min-width: 0; max-width: none; }

@@ -7,7 +7,6 @@ export function bytes(n: number | null | undefined, digits = 1): string {
   while (Math.abs(v) >= 1024 && i < u.length - 1) { v /= 1024; i++ }
   return v.toFixed(i === 0 ? 0 : digits) + ' ' + u[i]
 }
-export const gib = (n: number) => (n / 1024 ** 3).toFixed(1)
 export function num(n: number | null | undefined): string {
   if (n == null) return '—'
   if (n >= 1e9) return (n / 1e9).toFixed(1) + 'B'
